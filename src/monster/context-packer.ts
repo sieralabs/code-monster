@@ -1570,13 +1570,13 @@ const compactHunk = (lines: string[]): string[] => {
   }
   flush()
 
-  return groups.map((group) => {
+  return groups.map((group, groupIndex) => {
     const oldCount = group.lines.filter((line) => line.startsWith('-')).length
     const newCount = group.lines.filter((line) => line.startsWith('+')).length
-    const oldStart = oldCount === 0 ? group.oldStart - 1 : group.oldStart
-    const newStart = newCount === 0 ? group.newStart - 1 : group.newStart
+    const oldStart = oldCount === 0 ? Math.max(0, group.oldStart - 1) : group.oldStart
+    const newStart = newCount === 0 ? Math.max(0, group.newStart - 1) : group.newStart
     return [
-      `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${suffix}`,
+      `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${groupIndex === 0 ? suffix : ''}`,
       ...group.lines,
     ].join('\n')
   })
@@ -1613,13 +1613,17 @@ const truncateFileDiff = (diff: string, maxChars: number): string => {
   let current: string[] = []
   for (const line of lines.slice(firstHunk)) {
     if (line.startsWith('@@')) {
-      if (current.length > 0) hunks.push(...compactHunk(current))
+      if (current.length > 0) {
+        for (const compacted of compactHunk(current)) hunks.push(compacted)
+      }
       current = [line]
     } else {
       current.push(line)
     }
   }
-  if (current.length > 0) hunks.push(...compactHunk(current))
+  if (current.length > 0) {
+    for (const compacted of compactHunk(current)) hunks.push(compacted)
+  }
   return truncateText([...metadata, ...hunks].join('\n'), maxChars)
 }
 
