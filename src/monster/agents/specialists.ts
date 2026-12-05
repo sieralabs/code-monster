@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, isAbsolute, resolve } from 'node:path'
 import { generateObject, type ImagePart } from 'ai'
-import { MODELS } from '../config'
-import { SpecialistResponseSchema, type Finding } from './schema'
+import { MODELS } from '../config.js'
+import { SpecialistResponseSchema, type Finding } from './schema.js'
 
 export interface DiffFileContext {
   filePath: string

@@ -1,19 +1,19 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { extname, join, resolve } from 'node:path'
-import { runFixer, type FixerRunResult } from './agents/fixer'
-import { judgeFindings, type JudgeResult } from './agents/judge'
-import type { Finding } from './agents/schema'
+import { runFixer, type FixerRunResult } from './agents/fixer.js'
+import { judgeFindings, type JudgeResult } from './agents/judge.js'
+import type { Finding } from './agents/schema.js'
 import {
   runSpecialists,
   type SpecialistRunResult,
   type UIAuditBundle,
-} from './agents/specialists'
-import { MONSTER_CONFIG } from './config'
-import { packContext, type PackedContext } from './context-packer'
-import { runGatekeeper, type GatekeeperResult } from './gatekeeper'
-import { runRustRuntime, type RustRuntimeResult } from './runtime-rust'
-import { runRuntimeUIAudit } from './runtime-ui'
+} from './agents/specialists.js'
+import { MONSTER_CONFIG } from './config.js'
+import { packContext, type PackedContext } from './context-packer.js'
+import { runGatekeeper, type GatekeeperResult } from './gatekeeper.js'
+import { runRustRuntime, type RustRuntimeResult } from './runtime-rust.js'
+import { runRuntimeUIAudit } from './runtime-ui.js'
 
 export interface PipelineRuntimeResult {
   ui?: UIAuditBundle

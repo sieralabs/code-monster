@@ -18,12 +18,12 @@ import { promisify } from 'node:util'
 import { generateObject } from 'ai'
 import { execa } from 'execa'
 import { z } from 'zod'
-import { MODELS, MONSTER_CONFIG } from '../config'
-import { runGatekeeper, type GatekeeperResult } from '../gatekeeper'
-import { appendLesson } from '../memory'
-import { runRustRuntime } from '../runtime-rust'
-import { formatPackedContext, type PackedContextInput } from './specialists'
-import type { Finding } from './schema'
+import { MODELS, MONSTER_CONFIG } from '../config.js'
+import { runGatekeeper, type GatekeeperResult } from '../gatekeeper.js'
+import { appendLesson } from '../memory.js'
+import { runRustRuntime } from '../runtime-rust.js'
+import { formatPackedContext, type PackedContextInput } from './specialists.js'
+import type { Finding } from './schema.js'
 
 const execFileAsync = promisify(execFile)
 

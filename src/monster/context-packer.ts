@@ -4,7 +4,7 @@ import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { Lang, parse } from '@ast-grep/napi'
-import { AI_LESSONS_FILE, readLessons, type LessonEntry } from './memory'
+import { AI_LESSONS_FILE, readLessons, type LessonEntry } from './memory.js'
 
 const execFileAsync = promisify(execFile)
 

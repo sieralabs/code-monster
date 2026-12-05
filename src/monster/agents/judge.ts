@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { MONSTER_CONFIG } from '../config'
-import { FindingSchema, type Finding } from './schema'
-import type { LessonEntry, PackedContextInput } from './specialists'
+import { MONSTER_CONFIG } from '../config.js'
+import { FindingSchema, type Finding } from './schema.js'
+import type { LessonEntry, PackedContextInput } from './specialists.js'
 
 export type GatekeeperLanguage = 'typescript' | 'rust'
 export type GatekeeperTool = 'tsc' | 'biome' | 'cargo-clippy'

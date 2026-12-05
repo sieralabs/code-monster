@@ -3,7 +3,7 @@
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { execa } from 'execa'
-import { runPipeline, type PipelineResult } from './pipeline'
+import { runPipeline, type PipelineResult } from './pipeline.js'
 
 interface ParsedArgs {
   command?: string
@@ -192,12 +192,23 @@ const hookBlock = `#!/bin/sh
 # code-monster pre-push start
 while read local_ref local_sha remote_ref remote_sha
 do
+  case "$local_sha" in
+    *[!0]*)
+      ;;
+    *)
+      continue
+      ;;
+  esac
+
   case "$remote_sha" in
     *[!0]*)
       base="$remote_sha"
       ;;
     *)
-      base=$(git rev-parse "$local_sha^" 2>/dev/null) || continue
+      base=$(git merge-base "$local_sha" "$1/HEAD" 2>/dev/null)
+      if [ -z "$base" ]; then
+        base=$(git rev-parse "$local_sha^" 2>/dev/null) || continue
+      fi
       ;;
   esac
 
@@ -261,9 +272,13 @@ const runInit = async (args: ParsedArgs): Promise<number> => {
 export const main = async (argv = process.argv.slice(2)): Promise<number> => {
   try {
     const args = parseArgs(argv)
-    if (args.help || !args.command) {
+    if (args.help) {
       console.log(usage)
-      return args.command ? 0 : 2
+      return 0
+    }
+    if (!args.command) {
+      console.log(usage)
+      return 2
     }
 
     switch (args.command) {

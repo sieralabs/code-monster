@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./dist/monster",
+    "rootDir": "./src/monster",
+    "declaration": false,
+    "sourceMap": true
+  },
+  "include": ["src/monster/**/*.ts"]
+}

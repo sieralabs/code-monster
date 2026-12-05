@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { execa, type ResultPromise } from 'execa'
 import { chromium } from 'playwright'
-import { MONSTER_CONFIG } from './config'
+import { MONSTER_CONFIG } from './config.js'
 
 export interface UIAuditViewport {
   name: 'desktop' | 'mobile'
