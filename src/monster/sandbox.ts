@@ -139,7 +139,8 @@ export const sandboxSupported = (): boolean => {
   if (
     process.platform !== 'linux' ||
     !existsSync('/usr/bin/unshare') ||
-    !existsSync('/usr/sbin/capsh')
+    !existsSync('/usr/sbin/capsh') ||
+    !existsSync('/usr/sbin/ip')
   ) {
     return false
   }
@@ -300,12 +301,27 @@ export const spawnSandboxedProcess = (
       `const net = require('node:net')
 const socketPath = process.argv[2]
 const targetPort = Number(process.argv[3])
+const connectUpstream = (client, hosts) => {
+  const host = hosts.shift()
+  if (!host) {
+    client.destroy()
+    return
+  }
+  const upstream = net.connect(targetPort, host)
+  upstream.once('error', () => {
+    upstream.destroy()
+    connectUpstream(client, hosts)
+  })
+  upstream.once('connect', () => {
+    upstream.removeAllListeners('error')
+    client.on('error', () => upstream.destroy())
+    upstream.on('error', () => client.destroy())
+    client.pipe(upstream)
+    upstream.pipe(client)
+  })
+}
 const server = net.createServer((client) => {
-  const upstream = net.connect(targetPort, '127.0.0.1')
-  client.on('error', () => upstream.destroy())
-  upstream.on('error', () => client.destroy())
-  client.pipe(upstream)
-  upstream.pipe(client)
+  connectUpstream(client, ['::1', '127.0.0.1'])
 })
 server.on('error', () => process.exit(1))
 server.listen(socketPath)
@@ -404,7 +420,7 @@ fi
 set -e
 while IFS= read -r file; do
   [ -n "$file" ] || continue
-  if [ ! -e "$ROOT/tmp/$file" ]; then
+  if [ ! -e "$ROOT/tmp/$file" ] && [ ! -L "$ROOT/tmp/$file" ]; then
     printf '%s\n' "$file" >> "$MONSTER_SANDBOX_HIDDEN_TRACKED"
   fi
 done < "$MONSTER_SANDBOX_TRACKED_MANIFEST"

@@ -55,6 +55,7 @@ const initRepo = (): string => {
   git(directory, ['init'])
   mkdirSync(join(directory, 'src'), { recursive: true })
   writeFileSync(join(directory, 'src/index.ts'), "export const value = 'bug'\n")
+  writeFileSync(join(directory, 'src/untouched.ts'), 'export const untouched = true\n')
   commitAll(directory, 'initial')
   return directory
 }
@@ -111,7 +112,9 @@ describe('runFixer', () => {
     expect(result.verifiedCount).toBe(1)
     expect(result.results[0].status).toBe('verified')
     expect(readFileSync(join(workspace, 'src/index.ts'), 'utf8')).toContain('bug')
-    expect(readFileSync(patchPath, 'utf8')).toContain("+export const value = 'fixed'")
+    const exportedPatch = readFileSync(patchPath, 'utf8')
+    expect(exportedPatch).toContain("+export const value = 'fixed'")
+    expect(exportedPatch).not.toContain('untouched.ts')
   })
 
   it('stages candidate bytes without executing repository clean filters', async () => {
@@ -124,7 +127,10 @@ describe('runFixer', () => {
       script,
       `#!/bin/sh
 cat
-printf executed > '${workspace}/filter-executed'
+parent=$(ps -o args= -p $PPID)
+case "$parent" in
+  *" apply "*) printf executed > '${workspace}/filter-executed' ;;
+esac
 `
     )
     chmodSync(script, 0o755)

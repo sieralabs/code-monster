@@ -162,12 +162,13 @@ const gitResult = async (
   args: string[],
   options: { input?: string; env?: NodeJS.ProcessEnv } = {}
 ) =>
-  execa('git', ['-C', cwd, ...args], {
+  execa('git', ['-C', cwd, ...(await filterOverrideArgs(cwd)), ...args], {
     reject: false,
     timeout: 30_000,
     maxBuffer: 32 * 1024 * 1024,
     input: options.input,
     env: {
+      GIT_CONFIG_COUNT: undefined,
       GIT_INDEX_FILE: undefined,
       GIT_DIR: undefined,
       GIT_WORK_TREE: undefined,
@@ -175,6 +176,7 @@ const gitResult = async (
       GIT_OBJECT_DIRECTORY: undefined,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
       GIT_PREFIX: undefined,
+      ...(await filterOverrideEnvironment(cwd)),
       ...options.env,
     },
   })
@@ -237,8 +239,20 @@ const copyDependencyDirectory = async (
   })
 }
 
-const filterOverrideArgs = async (cwd: string): Promise<string[]> => {
-  const result = await gitResult(cwd, ['config', '--get-regexp', '^filter[.]'])
+async function filterOverrideArgs(cwd: string): Promise<string[]> {
+  const result = await execa('git', ['-C', cwd, 'config', '--get-regexp', '^filter[.]'], {
+    reject: false,
+    timeout: 30_000,
+    env: {
+      GIT_INDEX_FILE: undefined,
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_COMMON_DIR: undefined,
+      GIT_OBJECT_DIRECTORY: undefined,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+      GIT_PREFIX: undefined,
+    },
+  })
   if (result.failed && result.exitCode !== 1) {
     throw new Error(
       outputText(result.stderr) || 'could not read Git filter configuration'
@@ -257,7 +271,50 @@ const filterOverrideArgs = async (cwd: string): Promise<string[]> => {
     `filter.${driver}.smudge=`,
     '-c',
     `filter.${driver}.process=`,
+    '-c',
+    `filter.${driver}.required=false`,
   ])
+}
+
+const filterOverrideEnvironment = async (
+  cwd: string
+): Promise<Record<string, string | undefined>> => {
+  const result = await execa('git', ['-C', cwd, 'config', '--get-regexp', '^filter[.]'], {
+    reject: false,
+    timeout: 30_000,
+    env: {
+      GIT_INDEX_FILE: undefined,
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_COMMON_DIR: undefined,
+      GIT_OBJECT_DIRECTORY: undefined,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+      GIT_PREFIX: undefined,
+    },
+  })
+  const drivers = new Set<string>()
+  if (!result.failed) {
+    for (const line of outputText(result.stdout).split('\n')) {
+      const key = line.split(/\s+/, 1)[0]
+      const match = /^filter\.(.+)\.(?:clean|smudge|process)$/i.exec(key)
+      if (match) drivers.add(match[1])
+    }
+  }
+  const keys = [...drivers].flatMap((driver) => [
+    `filter.${driver}.clean=`,
+    `filter.${driver}.smudge=`,
+    `filter.${driver}.process=`,
+    `filter.${driver}.required=false`,
+  ])
+  const env: Record<string, string | undefined> = {
+    GIT_CONFIG_COUNT: keys.length > 0 ? String(keys.length) : undefined,
+  }
+  keys.forEach((value, index) => {
+    const separator = value.indexOf('=')
+    env[`GIT_CONFIG_KEY_${index}`] = value.slice(0, separator)
+    env[`GIT_CONFIG_VALUE_${index}`] = value.slice(separator + 1)
+  })
+  return env
 }
 
 const gitOrThrowWithoutFilters = async (cwd: string, args: string[]): Promise<string> =>
@@ -329,14 +386,14 @@ export const prepareFixWorktree = async (options: {
       baselineTree: reviewTree,
       capture: stagedCapture,
       cleanup: async () => {
-        await gitResult(workspace, ['worktree', 'remove', '--force', worktree])
+        await rm(worktree, { recursive: true, force: true }).catch(() => {})
+        await gitResult(workspace, ['worktree', 'prune'])
         await rm(parent, { recursive: true, force: true }).catch(() => {})
       },
     }
   } catch (error) {
-    await gitResult(workspace, ['worktree', 'remove', '--force', worktree]).catch(
-      () => {}
-    )
+    await rm(worktree, { recursive: true, force: true }).catch(() => {})
+    await gitResult(workspace, ['worktree', 'prune']).catch(() => {})
     await rm(parent, { recursive: true, force: true }).catch(() => {})
     throw error
   }
@@ -408,6 +465,7 @@ const writeRawWorktreeTree = async (
       'ls-files',
       '-z',
       '--cached',
+      '--stage',
     ])
     const untrackedOutput = await gitRawOrThrow(worktree, [
       '-c',
@@ -1110,6 +1168,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
               prepared.path,
               additionalStagedFiles
             )
+            await gitOrThrow(prepared.path, ['read-tree', patchCandidateTree])
 
             const verification = await verifyFix({
               cwd: prepared.path,
