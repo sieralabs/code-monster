@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { execa } from 'execa'
 
@@ -54,39 +54,73 @@ type CargoTargetCache = Map<string, CargoTargetInfo>
 interface RustResolverCache {
   cargoTargets: CargoTargetCache
   moduleMaps: Map<string, Map<string, string[]> | undefined>
+  manifests: Map<string, string[] | undefined>
 }
 
 const createRustResolverCache = (): RustResolverCache => ({
   cargoTargets: new Map(),
   moduleMaps: new Map(),
+  manifests: new Map(),
 })
 
 const MAX_MODULE_FILES = 1_000
+const MAX_CARGO_SCAN_ENTRIES = 5_000
+const MAX_CARGO_MANIFESTS = 200
 
 const normalizePath = (file: string): string =>
   file.replaceAll('\\', '/').replace(/^\.\//, '')
 
 const canonicalPath = (file: string): string => normalizePath(file)
 
-const isWithinPath = (child: string, parent: string): boolean => {
-  const pathDifference = relative(parent, child)
-  return (
-    pathDifference === '' ||
-    (!pathDifference.startsWith('..') && !isAbsolute(pathDifference))
-  )
+const CARGO_SCAN_IGNORED_DIRECTORIES = new Set([
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  'target',
+  'dist',
+  'build',
+  '.next',
+  'coverage',
+])
+
+const discoverCargoManifests = (cwd: string): string[] | undefined => {
+  const manifests: string[] = []
+  const pending = [cwd]
+  let visited = 0
+
+  while (pending.length > 0) {
+    const directory = pending.shift()
+    if (!directory) break
+
+    let entries
+    try {
+      entries = readdirSync(directory, { withFileTypes: true })
+    } catch {
+      continue
+    }
+
+    for (const entry of entries) {
+      if (visited >= MAX_CARGO_SCAN_ENTRIES || manifests.length >= MAX_CARGO_MANIFESTS) {
+        return undefined
+      }
+      visited += 1
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) {
+        if (!CARGO_SCAN_IGNORED_DIRECTORIES.has(entry.name)) pending.push(path)
+      } else if (entry.isFile() && entry.name === 'Cargo.toml') {
+        manifests.push(path)
+      }
+    }
+  }
+
+  return manifests.sort()
 }
 
-const findOwningManifest = (file: string, cwd: string): string | undefined => {
-  let directory = dirname(file)
-  while (isWithinPath(directory, cwd)) {
-    const manifest = join(directory, 'Cargo.toml')
-    if (existsSync(manifest)) return manifest
-    if (directory === cwd) break
-    const parent = dirname(directory)
-    if (parent === directory) break
-    directory = parent
-  }
-  return undefined
+const cargoManifests = (cwd: string, cache: RustResolverCache): string[] | undefined => {
+  const key = canonicalPath(cwd)
+  if (!cache.manifests.has(key)) cache.manifests.set(key, discoverCargoManifests(cwd))
+  return cache.manifests.get(key)
 }
 
 const stripTomlComment = (line: string): string => {
@@ -115,33 +149,40 @@ const decodeTomlString = (value: string, doubleQuoted: boolean): string => {
   }
 }
 
-const discoverBinaryRoots = (manifestDirectory: string): string[] => {
-  const binDirectory = join(manifestDirectory, 'src', 'bin')
-  if (!existsSync(binDirectory)) return []
+const discoverConventionTargetRoots = (
+  manifestDirectory: string,
+  ...relativeParts: string[]
+): string[] => {
+  const targetDirectory = join(manifestDirectory, ...relativeParts)
+  if (!existsSync(targetDirectory)) return []
 
   const roots: string[] = []
   let entries
   try {
-    entries = readdirSync(binDirectory, { withFileTypes: true })
+    entries = readdirSync(targetDirectory, { withFileTypes: true })
   } catch {
     return roots
   }
 
   for (const entry of entries) {
     if (entry.isFile() && entry.name.endsWith('.rs')) {
-      roots.push(join(binDirectory, entry.name))
+      roots.push(join(targetDirectory, entry.name))
     } else if (entry.isDirectory()) {
-      const main = join(binDirectory, entry.name, 'main.rs')
+      const main = join(targetDirectory, entry.name, 'main.rs')
       if (existsSync(main)) roots.push(main)
     }
   }
   return roots
 }
 
+const discoverBinaryRoots = (manifestDirectory: string): string[] =>
+  discoverConventionTargetRoots(manifestDirectory, 'src', 'bin')
+
 const readCargoTargets = (manifest: string): CargoTargetInfo => {
   const manifestDirectory = dirname(manifest)
   const targetRoots = new Set<string>()
   const binaryRoots: string[] = []
+  const otherTargetRoots: string[] = []
   let libraryRoot: string | undefined
   let section: 'lib' | 'bin' | 'test' | 'bench' | 'example' | 'other' = 'other'
 
@@ -182,6 +223,9 @@ const readCargoTargets = (manifest: string): CargoTargetInfo => {
     targetRoots.add(canonicalPath(targetPath))
     if (section === 'lib') libraryRoot = targetPath
     if (section === 'bin') binaryRoots.push(targetPath)
+    if (section === 'test' || section === 'bench' || section === 'example') {
+      otherTargetRoots.push(targetPath)
+    }
   }
 
   if (!libraryRoot) {
@@ -192,14 +236,25 @@ const readCargoTargets = (manifest: string): CargoTargetInfo => {
   const defaultMain = join(manifestDirectory, 'src', 'main.rs')
   if (existsSync(defaultMain)) binaryRoots.push(defaultMain)
   binaryRoots.push(...discoverBinaryRoots(manifestDirectory))
+  for (const targetType of ['tests', 'benches', 'examples']) {
+    otherTargetRoots.push(...discoverConventionTargetRoots(manifestDirectory, targetType))
+  }
 
   if (libraryRoot) targetRoots.add(canonicalPath(libraryRoot))
-  for (const binaryRoot of binaryRoots) targetRoots.add(canonicalPath(binaryRoot))
+  for (const targetRoot of [...binaryRoots, ...otherTargetRoots]) {
+    targetRoots.add(canonicalPath(targetRoot))
+  }
 
   const uniqueBinaryRoots = [...new Set(binaryRoots.map(canonicalPath))]
+  const uniqueOtherRoots = [...new Set(otherTargetRoots.map(canonicalPath))]
+  const moduleRoots = [
+    ...(libraryRoot ? [canonicalPath(libraryRoot)] : []),
+    ...uniqueBinaryRoots,
+    ...uniqueOtherRoots,
+  ]
   return {
     targetRoots,
-    moduleRoots: libraryRoot ? [libraryRoot] : uniqueBinaryRoots,
+    moduleRoots: [...new Set(moduleRoots)],
   }
 }
 
@@ -325,24 +380,45 @@ const nestingDepths = (text: string, stringRanges: Array<[number, number]>): num
   return depths
 }
 
-const parseModuleDeclarations = (source: string): ModuleDeclaration[] => {
+interface ModuleDeclarationScan {
+  declarations: ModuleDeclaration[]
+  indeterminate: boolean
+}
+
+const CONDITIONAL_MODULE_PATTERN = /#\s*\[\s*cfg(?:_attr)?\s*\(/
+
+const parseModuleDeclarations = (source: string): ModuleDeclarationScan => {
   const scan = scanRustSource(source)
   const depths = nestingDepths(scan.text, scan.stringRanges)
   const declarations: ModuleDeclaration[] = []
+  let indeterminate = false
   for (const match of scan.text.matchAll(MODULE_DECLARATION_PATTERN)) {
     const name = match.groups?.name
     const matchIndex = match.index ?? 0
     const insideString = scan.stringRanges.some(
       ([start, end]) => matchIndex >= start && matchIndex < end
     )
-    if (!name || insideString || depths[matchIndex] !== 0) continue
-    const pathMatch = match.groups?.attributes?.match(PATH_ATTRIBUTE_PATTERN)
+    if (!name || insideString) continue
+    if (depths[matchIndex] !== 0) {
+      indeterminate = true
+      continue
+    }
+    const attributes = match.groups?.attributes ?? ''
+    if (CONDITIONAL_MODULE_PATTERN.test(attributes)) {
+      indeterminate = true
+      continue
+    }
+    const pathMatch = attributes.match(PATH_ATTRIBUTE_PATTERN)
+    if (/#\s*\[\s*path\s*=/.test(attributes) && !pathMatch) {
+      indeterminate = true
+      continue
+    }
     declarations.push({
       name,
       path: pathMatch?.[1] ? decodeRustString(pathMatch[1]) : undefined,
     })
   }
-  return declarations
+  return { declarations, indeterminate }
 }
 
 const conventionalModuleFile = (
@@ -399,7 +475,10 @@ const buildModuleMap = (rootFile: string): Map<string, string[]> | undefined => 
       continue
     }
 
-    for (const declaration of parseModuleDeclarations(source)) {
+    const moduleScan = parseModuleDeclarations(source)
+    if (moduleScan.indeterminate) return undefined
+
+    for (const declaration of moduleScan.declarations) {
       const childFile = declaration.path
         ? resolve(dirname(node.file), declaration.path)
         : conventionalModuleFile(node.file, node.isRoot, declaration.name)
@@ -417,18 +496,27 @@ const buildModuleMap = (rootFile: string): Map<string, string[]> | undefined => 
   return mappings
 }
 
+type RootModuleResolution =
+  | { kind: 'no-match' }
+  | { kind: 'unique'; module: string }
+  | { kind: 'indeterminate' }
+
 const resolveModuleInRoot = (
   rootFile: string,
   file: string,
   cache: RustResolverCache
-): string | undefined => {
+): RootModuleResolution => {
   const rootKey = canonicalPath(rootFile)
   if (!cache.moduleMaps.has(rootKey)) {
     cache.moduleMaps.set(rootKey, buildModuleMap(rootFile))
   }
   const mappings = cache.moduleMaps.get(rootKey)
-  const logicalPaths = mappings?.get(canonicalPath(file)) ?? []
-  return logicalPaths.length === 1 ? logicalPaths[0] : undefined
+  if (!mappings) return { kind: 'indeterminate' }
+
+  const logicalPaths = mappings.get(canonicalPath(file)) ?? []
+  if (logicalPaths.length === 0) return { kind: 'no-match' }
+  if (logicalPaths.length === 1) return { kind: 'unique', module: logicalPaths[0] }
+  return { kind: 'indeterminate' }
 }
 
 const rustModuleForFileInCwd = (
@@ -441,18 +529,22 @@ const rustModuleForFileInCwd = (
 
   const absoluteCwd = resolve(cwd)
   const absoluteFile = resolve(absoluteCwd, normalizedFile)
-  const manifest = findOwningManifest(absoluteFile, absoluteCwd)
-  if (!manifest) return undefined
+  const manifests = cargoManifests(absoluteCwd, cache)
+  if (!manifests || manifests.length === 0) return undefined
 
-  const targets = cargoTargets(manifest, cache.cargoTargets)
   const canonicalFile = canonicalPath(absoluteFile)
-  if (targets.targetRoots.has(canonicalFile)) return undefined
-
   const logicalPaths = new Set<string>()
-  for (const moduleRoot of targets.moduleRoots) {
-    const logicalPath = resolveModuleInRoot(moduleRoot, absoluteFile, cache)
-    if (logicalPath) logicalPaths.add(logicalPath)
+  for (const manifest of manifests) {
+    const targets = cargoTargets(manifest, cache.cargoTargets)
+    if (targets.targetRoots.has(canonicalFile)) return undefined
+
+    for (const moduleRoot of targets.moduleRoots) {
+      const resolution = resolveModuleInRoot(moduleRoot, absoluteFile, cache)
+      if (resolution.kind === 'indeterminate') return undefined
+      if (resolution.kind === 'unique') logicalPaths.add(resolution.module)
+    }
   }
+
   return logicalPaths.size === 1 ? [...logicalPaths][0] : undefined
 }
 
@@ -600,10 +692,12 @@ export const runRustRuntime = async (
     })
     const stdout = outputText(result.stdout)
     const stderrOutput = outputText(result.stderr)
-    const passed = result.exitCode === 0
-    const stderr = passed
-      ? stderrOutput
-      : stderrOutput || result.shortMessage || result.message || 'cargo nextest failed'
+    const passed = !result.failed
+    const stderr =
+      stderrOutput ||
+      (passed || stdout
+        ? ''
+        : result.shortMessage || result.message || 'cargo nextest failed')
     return {
       passed,
       skipped: false,

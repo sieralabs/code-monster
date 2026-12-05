@@ -1,16 +1,31 @@
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
-import { describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test } from 'vitest'
 import {
   resolveAffectedRustTestModules,
   runRustRuntime,
   rustModuleForFile,
 } from '../../src/monster/runtime-rust'
 
+const temporaryDirectories: string[] = []
+
+const temporaryDirectory = (prefix: string): string => {
+  const directory = mkdtempSync(join(tmpdir(), prefix))
+  temporaryDirectories.push(directory)
+  return directory
+}
+
+afterEach(() => {
+  while (temporaryDirectories.length > 0) {
+    const directory = temporaryDirectories.pop()
+    if (directory) rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 const writeRustFixture = (files: Record<string, string>): string => {
-  const cwd = mkdtempSync(join(tmpdir(), 'monster-rust-fixture-'))
+  const cwd = temporaryDirectory('monster-rust-fixture-')
   for (const [file, contents] of Object.entries(files)) {
     const path = join(cwd, file)
     mkdirSync(dirname(path), { recursive: true })
@@ -103,6 +118,63 @@ describe('rustModuleForFile', () => {
     expect(rustModuleForFile('src/fast.rs', cwd)).toBeUndefined()
   })
 
+  test('widens different logical names across library and binary targets', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+      'src/lib.rs': '#[path = "shared.rs"]\nmod lib_side;\n',
+      'src/main.rs': '#[path = "shared.rs"]\nmod bin_side;\n',
+      'src/shared.rs': '',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
+  })
+
+  test('widens different logical names across workspace members', () => {
+    const cwd = writeRustFixture({
+      'core/Cargo.toml': '[package]\nname = "core"\nversion = "0.1.0"\n',
+      'core/src/lib.rs': 'mod shared;\n',
+      'core/src/shared.rs': '',
+      'app/Cargo.toml': '[package]\nname = "app"\nversion = "0.1.0"\n',
+      'app/src/lib.rs': '#[path = "../../core/src/shared.rs"]\nmod adapter;\n',
+    })
+
+    expect(rustModuleForFile('core/src/shared.rs', cwd)).toBeUndefined()
+  })
+
+  test('widens different logical names in integration test targets', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+      'src/lib.rs': 'mod shared;\n',
+      'src/shared.rs': '',
+      'tests/integration.rs': '#[path = "../src/shared.rs"]\nmod integration_shared;\n',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
+  })
+
+  test('widens when any target root has an ambiguous mapping', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+      'src/lib.rs':
+        '#[path = "shared.rs"]\nmod first;\n#[path = "shared.rs"]\nmod second;\n',
+      'src/main.rs': '#[path = "shared.rs"]\nmod binary_side;\n',
+      'src/shared.rs': '',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
+  })
+
+  test('widens conditional path overrides instead of guessing test configuration', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+      'src/lib.rs':
+        '#[cfg_attr(test, path = "shared.rs")]\nmod platform;\n#[path = "shared.rs"]\nmod direct;\n',
+      'src/shared.rs': '',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
+  })
+
   test('widens files that are not reachable through module declarations', () => {
     const cwd = writeRustFixture({
       'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
@@ -164,7 +236,7 @@ describe('runRustRuntime', () => {
   })
 
   test('runs cargo nextest with no-fail-fast and affected module filters', async () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'monster-rust-runtime-'))
+    const cwd = temporaryDirectory('monster-rust-runtime-')
     const { argsFile, env } = await writeFakeCargo(cwd, 'args')
 
     const result = await runRustRuntime({
@@ -219,8 +291,33 @@ describe('runRustRuntime', () => {
     expect(result.reason).toBe('No Rust files changed')
   })
 
+  test.skipIf(process.platform === 'win32')(
+    'fails a timed-out nextest run even when termination exits zero',
+    async () => {
+      const cwd = temporaryDirectory('monster-rust-runtime-')
+      const fakeBin = join(cwd, 'fake-bin')
+      await mkdir(fakeBin)
+      const cargo = join(fakeBin, 'cargo')
+      await writeFile(
+        cargo,
+        '#!/bin/sh\nexec node -e "process.on(\'SIGTERM\',()=>process.exit(0));setInterval(()=>{},1000)"\n'
+      )
+      await chmod(cargo, 0o755)
+
+      const result = await runRustRuntime({
+        cwd,
+        affectedModules: ['foo'],
+        timeoutMs: 100,
+        env: { PATH: `${fakeBin}${delimiter}${process.env.PATH}` },
+      })
+
+      expect(result.passed).toBe(false)
+    },
+    5_000
+  )
+
   test('returns compiler output instead of throwing when nextest fails', async () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'monster-rust-runtime-'))
+    const cwd = temporaryDirectory('monster-rust-runtime-')
     const { env } = await writeFakeCargo(cwd, 'failure')
 
     const result = await runRustRuntime({

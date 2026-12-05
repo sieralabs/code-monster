@@ -83,6 +83,7 @@ describe('runtime-ui helpers', () => {
     expect(normalizeRoute('/')).toBe('/')
     expect(normalizeRoute('//evil.test')).toBe('/evil.test')
     expect(normalizeRoute('/\\evil.test')).toBe('/evil.test')
+    expect(normalizeRoute('/\t/evil.test')).toBe('/evil.test')
     expect(screenshotFileName('/', 'desktop')).toMatch(/^index-desktop-[a-f0-9]{8}\.png$/)
     expect(screenshotFileName('/dashboard?tab=settings', 'mobile')).toMatch(
       /^dashboard-tab-settings-mobile-[a-f0-9]{8}\.png$/

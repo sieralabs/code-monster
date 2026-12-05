@@ -177,7 +177,8 @@ const executableName = (name: string): string =>
 export const normalizeRoute = (route: string): string => {
   const trimmed = route.trim()
   if (!trimmed) return '/'
-  return `/${trimmed.replace(/^[\\/]+/, '')}`
+  const withoutIgnoredCharacters = trimmed.replace(/[\t\n\r]/g, '')
+  return `/${withoutIgnoredCharacters.replace(/^[\\/]+/, '')}`
 }
 
 export const screenshotFileName = (
