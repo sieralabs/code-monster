@@ -61,6 +61,57 @@ describe('formatPackedContext', () => {
 
     expect(formatted).toBe('# Packed context\n\n## Diff with 15 lines of context')
   })
+
+  it('sanitizes audit bundles embedded in structured context', () => {
+    const uiAudit: UIAuditBundle = {
+      passed: false,
+      baseUrl: 'http://localhost:3099',
+      routes: ['/'],
+      outputDir: '/tmp/audit',
+      screenshots: [],
+      consoleErrors: [
+        {
+          route: '/',
+          viewport: 'desktop',
+          text: '{"token":"embedded-json-secret"}',
+        },
+      ],
+      pageErrors: [],
+      networkErrors: [
+        {
+          route: '/',
+          viewport: 'desktop',
+          type: 'http-error',
+          url: 'https://example.test/api?token=embedded-url-secret&ok=1',
+          method: 'GET',
+          resourceType: 'fetch',
+          status: 500,
+        },
+      ],
+      devServer: {
+        command: 'npm',
+        args: ['run', 'dev'],
+        port: 3099,
+        url: 'http://localhost:3099',
+        stdoutTail: 'embedded raw stdout secret',
+        stderrTail: 'embedded raw stderr secret',
+      },
+      durationMs: 25,
+    }
+
+    const formatted = formatPackedContext({
+      diff: '+const value = 1',
+      uiAudit,
+      runtime: { uiAudit },
+    })
+
+    expect(formatted).not.toContain('embedded-json-secret')
+    expect(formatted).not.toContain('embedded-url-secret')
+    expect(formatted).not.toContain('embedded raw stdout secret')
+    expect(formatted).not.toContain('embedded raw stderr secret')
+    expect(formatted).toContain('[redacted]')
+    expect(formatted).toContain('[omitted]')
+  })
 })
 
 describe('specialist agents', () => {
@@ -239,7 +290,7 @@ describe('specialist agents', () => {
         {
           route: '/',
           viewport: 'desktop',
-          text: 'Authorization: Bearer test-secret-token',
+          text: 'Authorization: Bearer test-secret-token {"token":"json-secret-token"}',
         },
       ],
       pageErrors: [],
@@ -270,6 +321,7 @@ describe('specialist agents', () => {
 
     const prompt = mockGenerateObject.mock.calls[0][0].prompt
     expect(prompt).not.toContain('test-secret-token')
+    expect(prompt).not.toContain('json-secret-token')
     expect(prompt).not.toContain('url-secret-token')
     expect(prompt).not.toContain('raw stdout secret')
     expect(prompt).not.toContain('raw stderr secret')

@@ -161,20 +161,6 @@ const formatValue = (value: unknown): string => {
   return JSON.stringify(value, null, 2)
 }
 
-export const formatPackedContext = (context: PackedContextInput): string => {
-  if (typeof context === 'string') return context
-  if (typeof context.prompt === 'string' && context.prompt.trim()) return context.prompt
-
-  const sections = Object.entries(context)
-    .map(([key, value]) => {
-      const formatted = formatValue(value).trim()
-      return formatted ? `## ${key}\n${formatted}` : ''
-    })
-    .filter(Boolean)
-
-  return sections.join('\n\n')
-}
-
 const mediaTypeForPath = (path: string): string => {
   switch (extname(path).toLowerCase()) {
     case '.jpg':
@@ -354,6 +340,10 @@ const sanitizeAuditText = (text: string): string => {
       '$1[redacted]'
     )
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(
+      /(["']?(?:token|password|passwd|secret|api[-_]?key|authorization|cookie|credential|session)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,}"']+)/gi,
+      '$1[redacted]'
+    )
     .replace(/\b(?:sk|xox[baprs]|ghp|github_pat|eyJ)[A-Za-z0-9._-]{8,}\b/g, '[redacted]')
 
   return redacted.length > 1000 ? `${redacted.slice(0, 1000)}...[truncated]` : redacted
@@ -380,6 +370,32 @@ const sanitizeAuditValue = (value: unknown, key = ''): unknown => {
 
 const sanitizeUIAudit = (uiAudit: UIAuditBundle): unknown => {
   return sanitizeAuditValue(uiAudit)
+}
+
+const sanitizeAuditBundles = (value: unknown): unknown => {
+  if (isUIAuditBundle(value)) return sanitizeUIAudit(value)
+  if (Array.isArray(value)) return value.map((entry) => sanitizeAuditBundles(entry))
+  if (isRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, sanitizeAuditBundles(entry)])
+    )
+  }
+
+  return value
+}
+
+export const formatPackedContext = (context: PackedContextInput): string => {
+  if (typeof context === 'string') return context
+  if (typeof context.prompt === 'string' && context.prompt.trim()) return context.prompt
+
+  const sections = Object.entries(context)
+    .map(([key, value]) => {
+      const formatted = formatValue(sanitizeAuditBundles(value)).trim()
+      return formatted ? `## ${key}\n${formatted}` : ''
+    })
+    .filter(Boolean)
+
+  return sections.join('\n\n')
 }
 
 const specialistInstructions: Record<SpecialistKind, string> = {
