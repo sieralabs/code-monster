@@ -298,6 +298,7 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     const sharedAbsolutePath =
       hooksPathScope.exitCode === 0 &&
       !hooksPathScope.stdout.startsWith('local') &&
+      !hooksPathScope.stdout.startsWith('worktree') &&
       isAbsolute(configuredHooksPath.stdout.trim())
     if (outsideRepository || sharedAbsolutePath) {
       throw new Error(
