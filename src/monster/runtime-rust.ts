@@ -385,7 +385,11 @@ interface ModuleDeclarationScan {
   indeterminate: boolean
 }
 
-const CONDITIONAL_MODULE_PATTERN = /#\s*\[\s*cfg(?:_attr)?\s*\(/
+const CONDITIONAL_ATTRIBUTE_COUNT_PATTERN = /#\s*\[\s*cfg(?:_attr)?\s*\(/g
+const ACTIVE_TEST_CFG_PATTERN = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/
+const INACTIVE_TEST_CFG_PATTERN = /#\s*\[\s*cfg\s*\(\s*not\s*\(\s*test\s*\)\s*\)\s*\]/
+const TEST_CFG_ATTR_PATH_PATTERN =
+  /#\s*\[\s*cfg_attr\s*\(\s*test\s*,\s*path\s*=\s*"((?:\\.|[^"\\])*)"\s*\)\s*\]/
 
 const parseModuleDeclarations = (source: string): ModuleDeclarationScan => {
   const scan = scanRustSource(source)
@@ -404,18 +408,33 @@ const parseModuleDeclarations = (source: string): ModuleDeclarationScan => {
       continue
     }
     const attributes = match.groups?.attributes ?? ''
-    if (CONDITIONAL_MODULE_PATTERN.test(attributes)) {
+    const conditionalAttributeCount = (
+      attributes.match(CONDITIONAL_ATTRIBUTE_COUNT_PATTERN) ?? []
+    ).length
+    const hasConditionalAttributes = conditionalAttributeCount > 0
+    const activeInTests = ACTIVE_TEST_CFG_PATTERN.test(attributes)
+    const inactiveInTests = INACTIVE_TEST_CFG_PATTERN.test(attributes)
+    const testPathMatch = attributes.match(TEST_CFG_ATTR_PATH_PATTERN)
+    if (inactiveInTests && conditionalAttributeCount === 1) continue
+    const hasOnlyKnownTestCfg =
+      !hasConditionalAttributes ||
+      (conditionalAttributeCount === 1 && (activeInTests || testPathMatch !== null))
+    if (hasConditionalAttributes && !hasOnlyKnownTestCfg) {
       indeterminate = true
       continue
     }
     const pathMatch = attributes.match(PATH_ATTRIBUTE_PATTERN)
-    if (/#\s*\[\s*path\s*=/.test(attributes) && !pathMatch) {
+    const configuredPath = testPathMatch?.[1] ?? pathMatch?.[1]
+    const hasUnsupportedPathAttribute = /#\s*\[\s*path\s*=/.test(attributes) && !pathMatch
+    const hasUnsupportedCfgAttrPath =
+      /#\s*\[\s*cfg_attr\s*\([\s\S]*?path\s*=/.test(attributes) && !testPathMatch
+    if (hasUnsupportedPathAttribute || hasUnsupportedCfgAttrPath) {
       indeterminate = true
       continue
     }
     declarations.push({
       name,
-      path: pathMatch?.[1] ? decodeRustString(pathMatch[1]) : undefined,
+      path: configuredPath ? decodeRustString(configuredPath) : undefined,
     })
   }
   return { declarations, indeterminate }

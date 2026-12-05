@@ -164,6 +164,16 @@ describe('rustModuleForFile', () => {
     expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
   })
 
+  test('resolves test-only conditional path overrides', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+      'src/lib.rs': '#[cfg_attr(test, path = "shared.rs")]\nmod platform;\n',
+      'src/shared.rs': '',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBe('platform')
+  })
+
   test('widens conditional path overrides instead of guessing test configuration', () => {
     const cwd = writeRustFixture({
       'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
