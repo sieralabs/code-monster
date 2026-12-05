@@ -244,7 +244,9 @@ export const runGatekeeper = async (
         'rust',
         'cargo-clippy',
         'cargo',
-        ['clippy', '--locked', '--', '-D', 'warnings'],
+        existsSync(join(cwd, 'Cargo.lock'))
+          ? ['clippy', '--locked', '--', '-D', 'warnings']
+          : ['clippy', '--', '-D', 'warnings'],
         cwd,
         timeoutMs,
         options.env,

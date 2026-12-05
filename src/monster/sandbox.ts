@@ -174,10 +174,14 @@ fi
 if [ -d "$MONSTER_SANDBOX_CARGO" ]; then
   mount --bind "$MONSTER_SANDBOX_CARGO" /media
   mount -o remount,bind,ro /media
+else
+  mount -t tmpfs tmpfs /media
 fi
 if [ -d "$MONSTER_SANDBOX_RUSTUP" ]; then
   mount --bind "$MONSTER_SANDBOX_RUSTUP" /srv
   mount -o remount,bind,ro /srv
+else
+  mount -t tmpfs tmpfs /srv
 fi
 if [ "$MONSTER_SANDBOX_SOURCE" != "/tmp" ] && [ "$MONSTER_SANDBOX_SOURCE" != "/" ]; then
   mount -t tmpfs tmpfs "$MONSTER_SANDBOX_SOURCE" 2>/dev/null || true
