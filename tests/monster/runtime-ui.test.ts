@@ -1,0 +1,148 @@
+import { mkdtempSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { chromium } from 'playwright'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
+import {
+  inspectUI,
+  normalizeRoute,
+  resolveDevServerPlan,
+  screenshotFileName,
+} from '../../src/monster/runtime-ui'
+
+vi.mock('playwright', () => ({
+  chromium: {
+    launch: vi.fn(),
+  },
+}))
+
+type Handler = (value: unknown) => void
+
+const makePage = () => {
+  const handlers = new Map<string, Handler[]>()
+  const page: any = {
+    on: vi.fn((event: string, handler: Handler) => {
+      handlers.set(event, [...(handlers.get(event) ?? []), handler])
+      return page
+    }),
+    goto: vi.fn(async () => {
+      const emit = (event: string, value: unknown) => {
+        for (const handler of handlers.get(event) ?? []) handler(value)
+      }
+      emit('console', {
+        type: () => 'error',
+        text: () => 'console exploded',
+        location: () => ({
+          url: 'http://app.test/app.js',
+          lineNumber: 4,
+          columnNumber: 2,
+        }),
+      })
+      emit('pageerror', new Error('uncaught exploded'))
+      emit('requestfailed', {
+        url: () => 'http://app.test/api',
+        method: () => 'GET',
+        resourceType: () => 'fetch',
+        failure: () => ({ errorText: 'net::ERR_FAILED' }),
+      })
+      emit('response', {
+        status: () => 500,
+        url: () => 'http://app.test/',
+        request: () => ({ method: () => 'GET', resourceType: () => 'document' }),
+      })
+    }),
+    waitForTimeout: vi.fn(async () => {}),
+    screenshot: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  }
+  return page
+}
+
+const installBrowserMock = () => {
+  const pages: any[] = []
+  const context = {
+    newPage: vi.fn(async () => {
+      const page = makePage()
+      pages.push(page)
+      return page
+    }),
+    close: vi.fn(async () => {}),
+  }
+  const browser = {
+    newContext: vi.fn(async () => context),
+    close: vi.fn(async () => {}),
+  }
+  vi.mocked(chromium.launch).mockResolvedValue(browser as any)
+  return { browser, context, pages }
+}
+
+describe('runtime-ui helpers', () => {
+  test('normalizes routes and creates collision-resistant screenshot names', () => {
+    expect(normalizeRoute('dashboard')).toBe('/dashboard')
+    expect(normalizeRoute('/')).toBe('/')
+    expect(screenshotFileName('/', 'desktop')).toMatch(/^index-desktop-[a-f0-9]{8}\.png$/)
+    expect(screenshotFileName('/dashboard?tab=settings', 'mobile')).toMatch(
+      /^dashboard-tab-settings-mobile-[a-f0-9]{8}\.png$/
+    )
+    expect(screenshotFileName('/a-b', 'desktop')).not.toBe(
+      screenshotFileName('/a/b', 'desktop')
+    )
+  })
+
+  test('resolves npm dev servers with an explicit forwarded port', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'monster-ui-plan-'))
+    await writeFile(
+      join(cwd, 'package.json'),
+      JSON.stringify({ scripts: { dev: 'vite' }, packageManager: 'npm@10.0.0' })
+    )
+
+    await expect(resolveDevServerPlan(cwd, 4321)).resolves.toEqual({
+      command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      args: ['run', 'dev', '--', '--port', '4321'],
+      port: 4321,
+      url: 'http://127.0.0.1:4321',
+    })
+  })
+})
+
+describe('inspectUI', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  test('captures desktop/mobile screenshots plus console, page, and network errors', async () => {
+    installBrowserMock()
+    const outputDir = mkdtempSync(join(tmpdir(), 'monster-ui-audit-'))
+
+    const bundle = await inspectUI('http://127.0.0.1:3099', {
+      routes: ['/'],
+      outputDir,
+      settleMs: 0,
+    })
+
+    expect(bundle.passed).toBe(false)
+    expect(bundle.screenshots).toHaveLength(2)
+    expect(
+      bundle.screenshots.map((shot) => [shot.viewport, shot.width, shot.height])
+    ).toEqual([
+      ['desktop', 1440, 900],
+      ['mobile', 390, 844],
+    ])
+    expect(bundle.consoleErrors).toHaveLength(2)
+    expect(bundle.consoleErrors[0]).toMatchObject({
+      route: '/',
+      viewport: 'desktop',
+      text: 'console exploded',
+      location: 'http://app.test/app.js:4:2',
+    })
+    expect(bundle.pageErrors).toHaveLength(2)
+    expect(bundle.networkErrors).toHaveLength(4)
+    expect(
+      bundle.networkErrors.filter((error) => error.type === 'request-failed')
+    ).toHaveLength(2)
+    expect(
+      bundle.networkErrors.filter((error) => error.type === 'http-error')
+    ).toHaveLength(2)
+  })
+})
