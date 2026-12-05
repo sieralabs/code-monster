@@ -1,4 +1,4 @@
-import { randomUUID, createHash } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import {
   cp,
   lstat,
@@ -28,6 +28,7 @@ import { execa } from 'execa'
 import { z } from 'zod'
 import { MODELS, MONSTER_CONFIG } from '../config.js'
 import { captureReviewState, type ReviewCapture } from '../context-packer.js'
+import { findingFingerprint, findingMessageFingerprint } from './finding-identity.js'
 import { runGatekeeper, type GatekeeperResult } from '../gatekeeper.js'
 import { appendLesson } from '../memory.js'
 import { runRustRuntime } from '../runtime-rust.js'
@@ -1044,14 +1045,6 @@ const applyPatchToWorkspace = async (
   ])
 }
 
-export const findingFingerprint = (finding: Finding): string =>
-  createHash('sha256')
-    .update(
-      `${finding.file.replaceAll('\\', '/')}\0${finding.line}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
-    )
-    .digest('hex')
-    .slice(0, 16)
-
 const ignoreFinding = async (
   workspace: string,
   finding: Finding,
@@ -1064,6 +1057,7 @@ const ignoreFinding = async (
       'ignored-finding',
       `file:${encodeURIComponent(finding.file.replaceAll('\\', '/'))}`,
       `fingerprint:${findingFingerprint(finding)}`,
+      `message-fingerprint:${findingMessageFingerprint(finding)}`,
       `reason:${reasonTag}`,
     ],
   }

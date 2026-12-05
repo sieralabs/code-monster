@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { MONSTER_CONFIG } from '../config.js'
+import { findingFingerprint, findingMessageFingerprint } from './finding-identity.js'
 import { FindingSchema, type Finding } from './schema.js'
 import type { LessonEntry, PackedContextInput } from './specialists.js'
 
@@ -199,14 +199,6 @@ const isSuppressionLesson = (lesson: string): boolean => {
   return /\bignore\b/i.test(lesson)
 }
 
-const findingFingerprint = (finding: Finding): string =>
-  createHash('sha256')
-    .update(
-      `${finding.file.replaceAll('\\', '/')}\0${finding.line}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
-    )
-    .digest('hex')
-    .slice(0, 16)
-
 const lessonTagValues = (lesson: string): string[] => {
   const prefix = lesson.match(/^((?:\[[^\]]+\]\s*)+)/)?.[1]
   if (!prefix) return []
@@ -215,7 +207,11 @@ const lessonTagValues = (lesson: string): string[] => {
   )
 }
 
-const matchesLesson = (finding: Finding, lesson: string): boolean => {
+const matchesLesson = (
+  finding: Finding,
+  lesson: string,
+  allowLineShift: boolean
+): boolean => {
   const normalizedFinding = normalizeText(finding.message)
   const normalizedLesson = normalizeText(
     lesson.replace(/^(?:\[[^\]]+\]\s*)+/, '').replace(SUPPRESSION_INSTRUCTION_PATTERN, '')
@@ -228,11 +224,21 @@ const matchesLesson = (finding: Finding, lesson: string): boolean => {
     const fileTag = tags.find((tag) => tag.startsWith('file:'))?.slice(5)
     const fingerprintTag = tags.find((tag) => tag.startsWith('fingerprint:'))?.slice(12)
     try {
-      return (
-        fileTag !== undefined &&
-        decodeURIComponent(fileTag) === normalizePath(finding.file) &&
-        fingerprintTag === findingFingerprint(finding)
-      )
+      if (
+        fileTag === undefined ||
+        decodeURIComponent(fileTag) !== normalizePath(finding.file)
+      ) {
+        return false
+      }
+
+      const messageFingerprintTag = tags
+        .find((tag) => tag.startsWith('message-fingerprint:'))
+        ?.slice(20)
+      const looseMatch =
+        allowLineShift &&
+        (fingerprintTag === findingMessageFingerprint(finding) ||
+          messageFingerprintTag === findingMessageFingerprint(finding))
+      return fingerprintTag === findingFingerprint(finding) || looseMatch
     } catch {
       return false
     }
@@ -392,6 +398,14 @@ export const judgeFindings = (
           ...readLessonsFile(options.workspace ?? process.cwd()),
         ]),
   ].filter(isSuppressionLesson)
+  const occurrenceCounts = new Map<string, number>()
+  for (const rawFinding of input) {
+    const parsed = FindingSchema.safeParse(rawFinding)
+    if (!parsed.success) continue
+    const key = `${normalizePath(parsed.data.file)}\0${normalizeText(parsed.data.message)}`
+    occurrenceCounts.set(key, (occurrenceCounts.get(key) ?? 0) + 1)
+  }
+
   const candidates: Finding[] = []
 
   for (const rawFinding of input) {
@@ -418,7 +432,9 @@ export const judgeFindings = (
       continue
     }
 
-    if (memoryLessons.some((lesson) => matchesLesson(finding, lesson))) {
+    const occurrenceKey = `${finding.file}\0${normalizeText(finding.message)}`
+    const allowLineShift = occurrenceCounts.get(occurrenceKey) === 1
+    if (memoryLessons.some((lesson) => matchesLesson(finding, lesson, allowLineShift))) {
       suppressed.push({ finding, reason: 'lesson-memory' })
       continue
     }
