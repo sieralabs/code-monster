@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { execa } from 'execa'
 import { readFile } from 'node:fs/promises'
 import { extname, join, resolve } from 'node:path'
 import { prepareFixWorktree, runFixer, type FixerRunResult } from './agents/fixer.js'
@@ -33,6 +34,7 @@ export interface PipelineResult {
   specialists?: SpecialistRunResult
   judge?: JudgeResult
   fixer?: FixerRunResult
+  fixerError?: string
   findings: Finding[]
   reportable: Finding[]
   critical: Finding[]
@@ -125,9 +127,20 @@ export const runPipeline = async (
 ): Promise<PipelineResult> => {
   const workspace = resolve(options.workspace ?? process.cwd())
   const deps = dependencies(options.deps)
+  const resolvedHeadSha = options.headSha
+    ? (
+        await execa('git', [
+          '-C',
+          workspace,
+          'rev-parse',
+          '--verify',
+          `${options.headSha}^{commit}`,
+        ])
+      ).stdout.trim()
+    : undefined
   const reviewWorktree = await prepareFixWorktree({
     workspace,
-    headSha: options.headSha,
+    headSha: resolvedHeadSha,
     linkDependencies: false,
     copyDependencies: true,
   })
@@ -155,7 +168,7 @@ export const runPipeline = async (
       workspace: reviewWorkspace,
       lessonWorkspace: workspace,
       baseSha: options.baseSha,
-      headSha: options.headSha,
+      headSha: resolvedHeadSha,
     })
     const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
     const runtime: PipelineRuntimeResult = { errors: [] }
@@ -268,17 +281,23 @@ ${JSON.stringify(runtimeEvidence, null, 2)}
     ].filter((error): error is string => Boolean(error))
     const incomplete = specialistErrors.length > 0
 
+    let fixerError: string | undefined
     const fixer =
       !incomplete && options.fix !== false && judge.shouldAutoFix
-        ? await deps.runFixer({
-            workspace,
-            findings: judge.autoFixable,
-            packedContext: specialistContext,
-            headSha: options.headSha,
-            reviewTree: reviewWorktree.baselineTree,
-            changedFiles,
-            interactive: options.interactive,
-          })
+        ? await deps
+            .runFixer({
+              workspace,
+              findings: judge.autoFixable,
+              packedContext: specialistContext,
+              headSha: resolvedHeadSha,
+              reviewTree: reviewWorktree.baselineTree,
+              changedFiles,
+              interactive: options.interactive,
+            })
+            .catch((error: unknown) => {
+              fixerError = errorMessage(error)
+              return undefined
+            })
         : undefined
 
     return {
@@ -290,6 +309,7 @@ ${JSON.stringify(runtimeEvidence, null, 2)}
       specialists,
       judge,
       fixer,
+      fixerError,
       findings: specialists.findings,
       reportable: judge.reportable,
       critical: judge.reportable.filter(

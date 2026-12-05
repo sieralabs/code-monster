@@ -95,7 +95,13 @@ const sandboxEnvironment = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
 let sandboxSupportProbe: boolean | undefined
 
 export const sandboxSupported = (): boolean => {
-  if (process.platform !== 'linux' || !existsSync('/usr/bin/unshare')) return false
+  if (
+    process.platform !== 'linux' ||
+    !existsSync('/usr/bin/unshare') ||
+    !existsSync('/usr/sbin/capsh')
+  ) {
+    return false
+  }
   sandboxSupportProbe ??=
     spawnSync('/usr/bin/unshare', ['-Urm', '/usr/bin/true'], {
       stdio: 'ignore',
@@ -159,6 +165,17 @@ const trackedFiles = (workspace: string): Set<string> => {
   }
 }
 
+const trackedDirectoryPrefixes = (tracked: ReadonlySet<string>): Set<string> => {
+  const prefixes = new Set<string>()
+  for (const file of tracked) {
+    const parts = file.split('/')
+    for (let index = 1; index < parts.length; index++) {
+      prefixes.add(parts.slice(0, index).join('/'))
+    }
+  }
+  return prefixes
+}
+
 interface SandboxLaunchOptions {
   workspace: string
   dependencyWorkspace?: string
@@ -210,9 +227,12 @@ export const spawnSandboxedProcess = (
   const sandboxRoot = join(overlayBase, 'root')
   mkdirSync(sandboxRoot, { recursive: true, mode: 0o700 })
   const trackedBeforeRun = trackedFiles(source)
+  const trackedPrefixes = trackedDirectoryPrefixes(trackedBeforeRun)
 
   const script = `
 set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 mount --make-rprivate /
 ROOT="$MONSTER_SANDBOX_ROOT"
 mkdir -p "$ROOT/tmp" "$ROOT/mnt" "$ROOT/media" "$ROOT/srv" "$ROOT/run" "$ROOT/usr" "$ROOT/etc" "$ROOT/dev" "$ROOT/proc" "$ROOT/var/tmp" "$ROOT/opt"
@@ -278,7 +298,7 @@ mount -t proc proc "$ROOT/proc"
 mount -t tmpfs tmpfs "$ROOT/var/tmp"
 mount -t tmpfs tmpfs "$ROOT/opt"
 unset MONSTER_SANDBOX_ROOT MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_RUSTBIN MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN MONSTER_SANDBOX_DEPUPPER MONSTER_SANDBOX_DEPWORK
-exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; exec "$@"' monster-sandbox "$@"
+exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; PATH=/tmp/node_modules/.bin:/mnt/bin:/media/bin:/run/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; exec "$@"' monster-sandbox "$@"
 `
 
   const bunHome = join(home, '.bun')
@@ -303,7 +323,7 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
     [
       options.network === true ? '-Urmfp' : '-Urmfpn',
       '--kill-child',
-      'sh',
+      '/bin/sh',
       '-c',
       script,
       'monster-sandbox',
@@ -336,23 +356,31 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
   )
   const sandboxLockfileChanges: string[] = []
   const sandboxTrackedChanges: string[] = []
+  const sandboxInspection: { error?: string } = {}
   ;(child as unknown as { sandboxLockfileChanges: string[] }).sandboxLockfileChanges =
     sandboxLockfileChanges
   ;(child as unknown as { sandboxTrackedChanges: string[] }).sandboxTrackedChanges =
     sandboxTrackedChanges
+  ;(child as unknown as { sandboxInspection: { error?: string } }).sandboxInspection =
+    sandboxInspection
   child
     .finally(async () => {
-      sandboxLockfileChanges.push(...overlayLockfileChanges(overlayUpper))
-      sandboxTrackedChanges.push(
-        ...overlayChangedPaths(overlayUpper)
-          .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
-          .filter(
-            (path) =>
-              trackedBeforeRun.has(path) ||
-              [...trackedBeforeRun].some((tracked) => tracked.startsWith(`${path}/`))
-          )
-      )
-      await execa('rm', ['-rf', overlayBase], { reject: false })
+      try {
+        sandboxLockfileChanges.push(
+          ...overlayLockfileChanges(overlayUpper)
+            .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
+            .filter((path) => trackedBeforeRun.has(path))
+        )
+        sandboxTrackedChanges.push(
+          ...overlayChangedPaths(overlayUpper)
+            .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
+            .filter((path) => trackedBeforeRun.has(path) || trackedPrefixes.has(path))
+        )
+      } catch (error) {
+        sandboxInspection.error = error instanceof Error ? error.message : String(error)
+      } finally {
+        await execa('rm', ['-rf', overlayBase], { reject: false })
+      }
     })
     .catch(() => {})
   return child
@@ -390,6 +418,18 @@ export const createVerificationCommandRunner = (options: {
       .sandboxLockfileChanges
     const trackedChanges = (child as unknown as { sandboxTrackedChanges?: string[] })
       .sandboxTrackedChanges
+    const inspectionError = (
+      child as unknown as { sandboxInspection?: { error?: string } }
+    ).sandboxInspection?.error
+    if (inspectionError !== undefined) {
+      return {
+        ...result,
+        failed: true,
+        exitCode: result.exitCode ?? 1,
+        stderr: `${outputText(result.stderr)}
+verification could not inspect overlay changes: ${inspectionError}`.trim(),
+      }
+    }
     if (trackedChanges?.length) {
       return {
         ...result,

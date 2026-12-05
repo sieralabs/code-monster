@@ -230,8 +230,7 @@ const matchesLesson = (finding: Finding, lesson: string): boolean => {
       return (
         fileTag !== undefined &&
         decodeURIComponent(fileTag) === normalizePath(finding.file) &&
-        fingerprintTag === findingFingerprint(finding) &&
-        normalizedLesson.startsWith(normalizedFinding)
+        fingerprintTag === findingFingerprint(finding)
       )
     } catch {
       return false

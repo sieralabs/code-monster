@@ -113,6 +113,7 @@ const summarizeResult = (result: PipelineResult) => ({
         errors: result.runtime.errors,
       }
     : undefined,
+  fixerError: result.fixerError,
   fixer: result.fixer
     ? {
         patchPath: result.fixer.patchPath,
@@ -179,6 +180,7 @@ const printHumanResult = (result: PipelineResult): void => {
   if (result.judge) {
     console.log(`Suppressed by Judge: ${result.judge.suppressed.length}`)
   }
+  if (result.fixerError) console.log(`Fixer: ${result.fixerError}`)
   if (result.fixer) {
     console.log(
       `Fixer: ${result.fixer.verifiedCount} verified, ${result.fixer.appliedCount} applied, ${result.fixer.failedCount} failed`

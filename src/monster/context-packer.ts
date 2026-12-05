@@ -1527,23 +1527,100 @@ export const buildContextPrompt = (context: Omit<PackedContext, 'prompt'>): stri
   return sections.join('\n\n')
 }
 
+const compactHunk = (lines: string[]): string[] => {
+  const header = lines[0]
+  const match = header.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/)
+  if (!match) return lines
+  let oldLine = Number(match[1])
+  let newLine = Number(match[3])
+  const suffix = match[5]
+  const groups: Array<{ oldStart: number; newStart: number; lines: string[] }> = []
+  let current: { oldStart: number; newStart: number; lines: string[] } | undefined
+
+  const flush = (): void => {
+    if (current && current.lines.length > 0) groups.push(current)
+    current = undefined
+  }
+
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('\\')) {
+      current?.lines.push(line)
+      continue
+    }
+    if (line.startsWith('-')) {
+      if (!current) current = { oldStart: oldLine, newStart: newLine, lines: [] }
+      current.lines.push(line)
+      oldLine++
+      continue
+    }
+    if (line.startsWith('+')) {
+      if (!current) current = { oldStart: oldLine, newStart: newLine, lines: [] }
+      current.lines.push(line)
+      newLine++
+      continue
+    }
+    flush()
+    if (line.startsWith(' ')) {
+      oldLine++
+      newLine++
+    } else if (line === '') {
+      oldLine++
+      newLine++
+    }
+  }
+  flush()
+
+  return groups.map((group) => {
+    const oldCount = group.lines.filter((line) => line.startsWith('-')).length
+    const newCount = group.lines.filter((line) => line.startsWith('+')).length
+    const oldStart = oldCount === 0 ? group.oldStart - 1 : group.oldStart
+    const newStart = newCount === 0 ? group.newStart - 1 : group.newStart
+    return [
+      `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${suffix}`,
+      ...group.lines,
+    ].join('\n')
+  })
+}
+
 const truncateFileDiff = (diff: string, maxChars: number): string => {
   if (diff.length <= maxChars) return diff
-  const essential = diff
-    .split('\n')
+  const lines = diff.split('\n')
+  const firstHunk = lines.findIndex((line) => line.startsWith('@@'))
+  if (firstHunk < 0) return truncateText(diff, maxChars)
+
+  const metadata = lines
+    .slice(0, firstHunk)
     .filter(
       (line) =>
         line.startsWith('diff --git ') ||
         line.startsWith('index ') ||
         line.startsWith('--- ') ||
         line.startsWith('+++ ') ||
-        line.startsWith('@@') ||
-        line.startsWith('+') ||
-        line.startsWith('-') ||
-        line.startsWith('\\ No newline')
+        line.startsWith('old mode') ||
+        line.startsWith('new mode') ||
+        line.startsWith('new file mode') ||
+        line.startsWith('deleted file mode') ||
+        line.startsWith('similarity index') ||
+        line.startsWith('dissimilarity index') ||
+        line.startsWith('rename from') ||
+        line.startsWith('rename to') ||
+        line.startsWith('copy from') ||
+        line.startsWith('copy to') ||
+        line.startsWith('Binary files') ||
+        line.startsWith('GIT binary patch')
     )
-    .join('\n')
-  return truncateText(essential, maxChars)
+  const hunks: string[] = []
+  let current: string[] = []
+  for (const line of lines.slice(firstHunk)) {
+    if (line.startsWith('@@')) {
+      if (current.length > 0) hunks.push(...compactHunk(current))
+      current = [line]
+    } else {
+      current.push(line)
+    }
+  }
+  if (current.length > 0) hunks.push(...compactHunk(current))
+  return truncateText([...metadata, ...hunks].join('\n'), maxChars)
 }
 
 const truncateDiffByFile = (

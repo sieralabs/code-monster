@@ -11,14 +11,23 @@ import type { GatekeeperResult } from '../../src/monster/gatekeeper'
 import { runPipeline } from '../../src/monster/pipeline'
 import type { RustRuntimeResult } from '../../src/monster/runtime-rust'
 
+const fixtureGitEnv = (): NodeJS.ProcessEnv => {
+  const env = { ...process.env }
+  delete env.GIT_INDEX_FILE
+  delete env.GIT_DIR
+  delete env.GIT_WORK_TREE
+  delete env.GIT_COMMON_DIR
+  return env
+}
+
 const workspace = (): string => {
   const directory = mkdtempSync(join(tmpdir(), 'monster-pipeline-test-'))
   writeFileSync(
     join(directory, 'package.json'),
     JSON.stringify({ scripts: { dev: 'node server.js' } })
   )
-  execFileSync('git', ['init'], { cwd: directory, stdio: 'ignore' })
-  execFileSync('git', ['add', '-A'], { cwd: directory })
+  execFileSync('git', ['init'], { cwd: directory, stdio: 'ignore', env: fixtureGitEnv() })
+  execFileSync('git', ['add', '-A'], { cwd: directory, env: fixtureGitEnv() })
   execFileSync(
     'git',
     [
@@ -30,7 +39,7 @@ const workspace = (): string => {
       '-m',
       'initial',
     ],
-    { cwd: directory, stdio: 'ignore' }
+    { cwd: directory, stdio: 'ignore', env: fixtureGitEnv() }
   )
   return directory
 }
