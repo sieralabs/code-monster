@@ -1,0 +1,179 @@
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import { judgeFindings, readLessonsFile } from '../../../src/monster/agents/judge'
+import type { Finding } from '../../../src/monster/agents/schema'
+
+const finding = (overrides: Partial<Finding> = {}): Finding => ({
+  severity: 8,
+  file: 'src/index.ts',
+  line: 12,
+  message: 'Unhandled promise rejection can crash the process',
+  suggestion: 'Await the promise or attach an error handler',
+  ...overrides,
+})
+
+describe('judgeFindings', () => {
+  it('drops findings below the report threshold', () => {
+    const result = judgeFindings([
+      finding({ severity: 6 }),
+      finding({ severity: 7, message: 'SQL input reaches a raw query' }),
+    ])
+
+    expect(result.reportable).toHaveLength(1)
+    expect(result.reportable[0].severity).toBe(7)
+    expect(result.suppressed.map((entry) => entry.reason)).toContain(
+      'below-report-threshold'
+    )
+    expect(result.thresholds).toEqual({
+      minSeverityToReport: 7,
+      minSeverityToAutoFix: 8,
+      maxFixRetries: 2,
+    })
+  })
+
+  it('uses the config thresholds for reportable and auto-fixable findings', () => {
+    const result = judgeFindings([
+      finding({ severity: 7, message: 'A user-facing correctness bug' }),
+      finding({ severity: 9, message: 'A severe correctness bug' }),
+    ])
+
+    expect(result.reportable).toHaveLength(2)
+    expect(result.autoFixable).toHaveLength(1)
+    expect(result.autoFixable[0].severity).toBe(9)
+    expect(result.shouldAutoFix).toBe(true)
+  })
+
+  it('removes noisy non-actionable findings even when severity is high', () => {
+    const result = judgeFindings([
+      finding({ message: 'Formatting could be improved in this file' }),
+    ])
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('noise')
+  })
+
+  it('deduplicates equivalent findings and keeps the higher severity', () => {
+    const result = judgeFindings([
+      finding({
+        severity: 7,
+        message: 'Unhandled promise rejection crashes the process',
+      }),
+      finding({
+        severity: 9,
+        message: 'An unhandled promise rejection can crash the process',
+        suggestion: 'Catch the rejection and return a controlled error response',
+      }),
+    ])
+
+    expect(result.reportable).toHaveLength(1)
+    expect(result.reportable[0].severity).toBe(9)
+    expect(result.reportable[0].suggestion).toContain('controlled error')
+    expect(result.suppressed.map((entry) => entry.reason)).toContain('duplicate')
+  })
+
+  it('drops findings for files outside the packed context when valid files are provided', () => {
+    const result = judgeFindings([finding()], { validFiles: ['src/other.ts'] })
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('unknown-file')
+  })
+
+  it('can derive valid files and lesson memory from a Lane 2 packed context', () => {
+    const result = judgeFindings([finding(), finding({ file: 'src/other.ts' })], {
+      packedContext: {
+        changedFiles: [{ filePath: 'src/index.ts', diff: '', identifiers: [] }],
+        lessons: [],
+      },
+    })
+
+    expect(result.reportable.map((entry) => entry.file)).toEqual(['src/index.ts'])
+    expect(result.suppressed.map((entry) => entry.reason)).toContain('unknown-file')
+  })
+
+  it('suppresses explicit false-positive lessons from .ai-lessons.md', () => {
+    const workspace = mkdtempSync(join(tmpdir(), 'monster-judge-'))
+    writeFileSync(
+      join(workspace, '.ai-lessons.md'),
+      '# AI Lessons\n- 2026-12-05: [false-positive] Unhandled promise rejection in generated client code; do not report it.\n'
+    )
+
+    const result = judgeFindings(
+      [
+        finding({
+          message: 'Unhandled promise rejection in generated client code',
+        }),
+      ],
+      { workspace }
+    )
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
+    expect(readLessonsFile(workspace)).toHaveLength(1)
+  })
+
+  it('does not suppress ordinary lessons that are not explicit false-positive guidance', () => {
+    const result = judgeFindings([finding()], {
+      lessons: '- Prefer narrow error types in new code.',
+    })
+
+    expect(result.reportable).toHaveLength(1)
+  })
+
+  it('accepts structured Lane 2 lesson entries with false-positive tags', () => {
+    const result = judgeFindings(
+      [
+        finding({
+          message: 'Unhandled promise rejection in generated client code',
+        }),
+      ],
+      {
+        lessons: [
+          {
+            text: 'Unhandled promise rejection in generated client code',
+            tags: ['false-positive'],
+          },
+        ],
+      }
+    )
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
+  })
+
+  it('does not over-suppress a broader finding using a narrower lesson', () => {
+    const result = judgeFindings([finding({ message: 'Unhandled promise rejection' })], {
+      lessons:
+        '- Unhandled promise rejection in generated client code is a false positive; do not report it.',
+    })
+
+    expect(result.reportable).toHaveLength(1)
+  })
+
+  it('reflects a failed gatekeeper result without inventing findings', () => {
+    const result = judgeFindings([finding()], {
+      gatekeeper: {
+        passed: false,
+        shouldInvokeLLM: false,
+        languages: ['typescript'],
+        checks: [],
+        skippedChecks: [],
+        failureSummary: ['tsc failed'],
+        durationMs: 10,
+      },
+    })
+
+    expect(result.gatekeeperPassed).toBe(false)
+    expect(result.reportable).toHaveLength(1)
+  })
+
+  it('sorts reportable findings by descending severity', () => {
+    const result = judgeFindings([
+      finding({ severity: 7, message: 'Moderate correctness bug' }),
+      finding({ severity: 10, message: 'Critical correctness bug' }),
+    ])
+
+    expect(result.reportable.map((entry) => entry.severity)).toEqual([10, 7])
+  })
+})

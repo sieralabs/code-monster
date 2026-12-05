@@ -1,0 +1,339 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { MONSTER_CONFIG } from '../config'
+import { FindingSchema, type Finding } from './schema'
+import type { LessonEntry, PackedContextInput } from './specialists'
+
+export type GatekeeperLanguage = 'typescript' | 'rust'
+export type GatekeeperTool = 'tsc' | 'biome' | 'cargo-clippy'
+export type GatekeeperCheckStatus = 'passed' | 'failed'
+
+export interface GatekeeperCommandResult {
+  language: GatekeeperLanguage
+  tool: GatekeeperTool
+  command: string
+  args: string[]
+  status: GatekeeperCheckStatus
+  exitCode: number | null
+  stdout: string
+  stderr: string
+  durationMs: number
+}
+
+export interface GatekeeperSkippedCheck {
+  language: GatekeeperLanguage
+  tool: GatekeeperTool
+  reason: string
+}
+
+export interface GatekeeperResult {
+  passed: boolean
+  shouldInvokeLLM: boolean
+  languages: GatekeeperLanguage[]
+  checks: GatekeeperCommandResult[]
+  skippedChecks: GatekeeperSkippedCheck[]
+  failureSummary: string[]
+  durationMs: number
+}
+
+export interface JudgeThresholds {
+  minSeverityToReport: number
+  minSeverityToAutoFix: number
+  maxFixRetries: number
+}
+
+export interface JudgeOptions {
+  workspace?: string
+  lessons?: string | readonly (string | LessonEntry)[]
+  packedContext?: PackedContextInput
+  validFiles?: readonly string[]
+  gatekeeper?: GatekeeperResult
+  thresholds?: Partial<JudgeThresholds>
+}
+
+export type SuppressionReason =
+  | 'invalid-schema'
+  | 'unknown-file'
+  | 'noise'
+  | 'below-report-threshold'
+  | 'lesson-memory'
+  | 'duplicate'
+
+export interface SuppressedFinding {
+  finding: Finding
+  reason: SuppressionReason
+}
+
+export interface JudgeResult {
+  findings: Finding[]
+  reportable: Finding[]
+  autoFixable: Finding[]
+  suppressed: SuppressedFinding[]
+  thresholds: JudgeThresholds
+  gatekeeperPassed: boolean
+  shouldInvokeLLM: boolean
+  shouldAutoFix: boolean
+}
+
+const NOISE_PATTERNS = [
+  /^\s*(nit|style)\b/i,
+  /\b(whitespace|typo|missing semicolon)\b/i,
+  /\bformatting could be improved\b/i,
+  /\bconsider adding (documentation|comments|tests)\b/i,
+  /\bcould be (cleaner|more idiomatic|improved)\b/i,
+]
+
+const normalizePath = (file: string): string => file.replaceAll('\\', '/')
+
+const normalizeText = (text: string): string => {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+}
+
+const tokenSet = (text: string): Set<string> => {
+  const stopwords = new Set([
+    'a',
+    'an',
+    'and',
+    'are',
+    'be',
+    'do',
+    'for',
+    'in',
+    'is',
+    'it',
+    'not',
+    'of',
+    'on',
+    'or',
+    'report',
+    'the',
+    'this',
+    'to',
+  ])
+
+  return new Set(
+    normalizeText(text)
+      .split(/\s+/)
+      .filter((token) => token.length > 2 && !stopwords.has(token))
+  )
+}
+
+const tokenIntersection = (left: Set<string>, right: Set<string>): number => {
+  let intersection = 0
+  for (const token of left) {
+    if (right.has(token)) intersection += 1
+  }
+
+  return intersection
+}
+
+const overlapSimilarity = (left: string, right: string): number => {
+  const leftTokens = tokenSet(left)
+  const rightTokens = tokenSet(right)
+  if (leftTokens.size === 0 || rightTokens.size === 0) return 0
+
+  return (
+    tokenIntersection(leftTokens, rightTokens) /
+    Math.min(leftTokens.size, rightTokens.size)
+  )
+}
+
+const jaccardSimilarity = (left: string, right: string): number => {
+  const leftTokens = tokenSet(left)
+  const rightTokens = tokenSet(right)
+  if (leftTokens.size === 0 || rightTokens.size === 0) return 0
+
+  const intersection = tokenIntersection(leftTokens, rightTokens)
+  const union = leftTokens.size + rightTokens.size - intersection
+  return intersection / union
+}
+
+const isNoise = (finding: Finding): boolean => {
+  return NOISE_PATTERNS.some((pattern) => pattern.test(finding.message))
+}
+
+const lessonLines = (
+  lessons: string | readonly (string | LessonEntry)[] | undefined
+): string[] => {
+  if (!lessons) return []
+  const lines = typeof lessons === 'string' ? lessons.split('\n') : lessons
+
+  return lines
+    .map((line) => {
+      const text =
+        typeof line === 'string'
+          ? line
+          : `${line.tags.length > 0 ? `[${line.tags.join(', ')}] ` : ''}${line.text}`
+
+      return text
+        .replace(/^\s*(?:[-*+]|\d+\.)\s*/, '')
+        .replace(/^\d{4}-\d{2}-\d{2}:\s*/, '')
+        .trim()
+    })
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+}
+
+const isSuppressionLesson = (lesson: string): boolean => {
+  return /\b(false[ -]positive|do not report|don't report|ignore|not a bug|noise)\b/i.test(
+    lesson
+  )
+}
+
+const matchesLesson = (finding: Finding, lesson: string): boolean => {
+  const normalizedFinding = normalizeText(finding.message)
+  const normalizedLesson = normalizeText(
+    lesson
+      .replace(/^(?:\[[^\]]+\]\s*)+/, '')
+      .replace(
+        /\b(false[ -]positive|do not report|don't report|ignore|not a bug|noise)\b/gi,
+        ''
+      )
+  )
+
+  if (!normalizedFinding || !normalizedLesson) return false
+  return (
+    normalizedFinding === normalizedLesson ||
+    normalizedFinding.includes(normalizedLesson) ||
+    jaccardSimilarity(finding.message, normalizedLesson) >= 0.6
+  )
+}
+
+export const readLessonsFile = (workspace: string): string[] => {
+  const lessonsPath = join(workspace, '.ai-lessons.md')
+  if (!existsSync(lessonsPath)) return []
+
+  return lessonLines(readFileSync(lessonsPath, 'utf8'))
+}
+
+const gatekeeperStatus = (gatekeeper: GatekeeperResult | undefined): boolean => {
+  return gatekeeper?.passed ?? true
+}
+
+const betterDuplicate = (current: Finding, candidate: Finding): Finding => {
+  if (candidate.severity !== current.severity) {
+    return candidate.severity > current.severity ? candidate : current
+  }
+
+  return candidate.suggestion.length > current.suggestion.length ? candidate : current
+}
+
+const duplicateIndex = (findings: Finding[], candidate: Finding): number => {
+  const candidateFile = normalizePath(candidate.file)
+
+  return findings.findIndex((existing) => {
+    if (
+      normalizePath(existing.file) !== candidateFile ||
+      existing.line !== candidate.line
+    ) {
+      return false
+    }
+
+    return (
+      normalizeText(existing.message) === normalizeText(candidate.message) ||
+      overlapSimilarity(existing.message, candidate.message) >= 0.75
+    )
+  })
+}
+
+export const judgeFindings = (
+  input: readonly Finding[],
+  options: JudgeOptions = {}
+): JudgeResult => {
+  const thresholds: JudgeThresholds = {
+    minSeverityToReport:
+      options.thresholds?.minSeverityToReport ?? MONSTER_CONFIG.minSeverityToReport,
+    minSeverityToAutoFix:
+      options.thresholds?.minSeverityToAutoFix ?? MONSTER_CONFIG.minSeverityToAutoFix,
+    maxFixRetries: options.thresholds?.maxFixRetries ?? MONSTER_CONFIG.maxFixRetries,
+  }
+
+  const suppressed: SuppressedFinding[] = []
+  const packedContext =
+    typeof options.packedContext === 'object' && options.packedContext !== null
+      ? options.packedContext
+      : undefined
+  const contextFiles = packedContext?.changedFiles?.map((file) => file.filePath)
+  const contextLessons = packedContext?.lessons ?? []
+  const validFiles = (options.validFiles ?? contextFiles)?.map(normalizePath)
+  const memoryLessons = [
+    ...lessonLines(contextLessons),
+    ...lessonLines(options.lessons),
+    ...readLessonsFile(options.workspace ?? process.cwd()),
+  ].filter(isSuppressionLesson)
+  const candidates: Finding[] = []
+
+  for (const rawFinding of input) {
+    const parsed = FindingSchema.safeParse(rawFinding)
+    if (!parsed.success) {
+      suppressed.push({ finding: rawFinding, reason: 'invalid-schema' })
+      continue
+    }
+
+    const finding = { ...parsed.data, file: normalizePath(parsed.data.file) }
+
+    if (validFiles && !validFiles.includes(finding.file)) {
+      suppressed.push({ finding, reason: 'unknown-file' })
+      continue
+    }
+
+    if (isNoise(finding)) {
+      suppressed.push({ finding, reason: 'noise' })
+      continue
+    }
+
+    if (finding.severity < thresholds.minSeverityToReport) {
+      suppressed.push({ finding, reason: 'below-report-threshold' })
+      continue
+    }
+
+    if (memoryLessons.some((lesson) => matchesLesson(finding, lesson))) {
+      suppressed.push({ finding, reason: 'lesson-memory' })
+      continue
+    }
+
+    candidates.push(finding)
+  }
+
+  const deduped: Finding[] = []
+  for (const candidate of candidates) {
+    const index = duplicateIndex(deduped, candidate)
+    if (index === -1) {
+      deduped.push(candidate)
+      continue
+    }
+
+    const existing = deduped[index]
+    deduped[index] = betterDuplicate(existing, candidate)
+    suppressed.push({
+      finding: deduped[index] === candidate ? existing : candidate,
+      reason: 'duplicate',
+    })
+  }
+
+  const reportable = deduped.sort(
+    (left, right) =>
+      right.severity - left.severity ||
+      left.file.localeCompare(right.file) ||
+      left.line - right.line
+  )
+  const autoFixable = reportable.filter(
+    (finding) => finding.severity >= thresholds.minSeverityToAutoFix
+  )
+  const passed = gatekeeperStatus(options.gatekeeper)
+
+  return {
+    findings: reportable,
+    reportable,
+    autoFixable,
+    suppressed,
+    thresholds,
+    gatekeeperPassed: passed,
+    shouldInvokeLLM: options.gatekeeper?.shouldInvokeLLM ?? true,
+    shouldAutoFix: autoFixable.length > 0,
+  }
+}
+
+export const judge = judgeFindings
