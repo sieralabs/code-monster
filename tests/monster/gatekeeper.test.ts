@@ -11,23 +11,29 @@ const makeTool = async (
   cwd: string,
   name: string,
   exitCode: number,
-  output = ''
+  output = '',
+  stream: 'stdout' | 'stderr' = 'stderr'
 ): Promise<void> => {
   const bin = join(cwd, 'node_modules', '.bin')
   await mkdir(bin, { recursive: true })
   const isWindows = process.platform === 'win32'
   const path = join(bin, isWindows ? `${name}.cmd` : name)
+  const stderrRedirect = stream === 'stderr' ? (isWindows ? ' 1>&2' : ' >&2') : ''
   const contents = isWindows
-    ? `@echo off\n${output ? `echo ${output} 1>&2\n` : ''}exit /b ${exitCode}\n`
-    : `#!/bin/sh\nprintf '%s' '${output}' >&2\nexit ${exitCode}\n`
+    ? `@echo off\n${output ? `echo ${output}${stderrRedirect}\n` : ''}exit /b ${exitCode}\n`
+    : `#!/bin/sh\nprintf '%s' '${output}'${stderrRedirect}\nexit ${exitCode}\n`
   await writeFile(path, contents)
   await chmod(path, 0o755)
 }
 
-const typeScriptFixture = async (tscExit: number, biomeExit: number): Promise<string> => {
+const typeScriptFixture = async (
+  tscExit: number,
+  biomeExit: number,
+  tscStream: 'stdout' | 'stderr' = 'stderr'
+): Promise<string> => {
   const cwd = fixture()
   await writeFile(join(cwd, 'tsconfig.json'), '{}')
-  await makeTool(cwd, 'tsc', tscExit, tscExit ? 'error TS1005' : '')
+  await makeTool(cwd, 'tsc', tscExit, tscExit ? 'error TS1005' : '', tscStream)
   await makeTool(cwd, 'biome', biomeExit, biomeExit ? 'lint error' : '')
   return cwd
 }
@@ -46,7 +52,7 @@ describe('runGatekeeper', () => {
   })
 
   test('blocks the LLM gate and summarizes compiler failures', async () => {
-    const cwd = await typeScriptFixture(1, 0)
+    const cwd = await typeScriptFixture(1, 0, 'stdout')
 
     const result = await runGatekeeper({ cwd })
 
@@ -55,6 +61,30 @@ describe('runGatekeeper', () => {
     expect(result.failureSummary.join('\n')).toContain('tsc failed')
     expect(result.failureSummary.join('\n')).toContain('error TS1005')
   })
+
+  test.skipIf(process.platform === 'win32')(
+    'fails a timed-out check even when the child exits zero after termination',
+    async () => {
+      const cwd = fixture()
+      await writeFile(join(cwd, 'tsconfig.json'), '{}')
+      const bin = join(cwd, 'node_modules', '.bin')
+      await mkdir(bin, { recursive: true })
+      const tsc = join(bin, 'tsc')
+      await writeFile(
+        tsc,
+        '#!/bin/sh\nexec node -e "process.on(\'SIGTERM\',()=>process.exit(0));setInterval(()=>{},1000)"\n'
+      )
+      await chmod(tsc, 0o755)
+      await makeTool(cwd, 'biome', 0)
+
+      const result = await runGatekeeper({ cwd, timeoutMs: 100 })
+
+      expect(result.passed).toBe(false)
+      expect(result.shouldInvokeLLM).toBe(false)
+      expect(result.checks.find((check) => check.tool === 'tsc')?.status).toBe('failed')
+    },
+    5_000
+  )
 
   test('runs cargo clippy with warnings denied for Rust projects', async () => {
     const cwd = fixture()

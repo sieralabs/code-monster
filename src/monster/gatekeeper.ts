@@ -125,7 +125,7 @@ const runCommand = async (
     })
     const stdout = outputText(result.stdout)
     const stderrOutput = outputText(result.stderr)
-    const passed = result.exitCode === 0
+    const passed = !result.failed
     return {
       language,
       tool,
@@ -134,9 +134,11 @@ const runCommand = async (
       status: passed ? 'passed' : 'failed',
       exitCode: result.exitCode ?? null,
       stdout,
-      stderr: passed
-        ? stderrOutput
-        : stderrOutput || result.shortMessage || result.message || 'Command failed',
+      stderr:
+        stderrOutput ||
+        (passed || stdout
+          ? ''
+          : result.shortMessage || result.message || 'Command failed'),
       durationMs: Math.round(performance.now() - started),
     }
   } catch (error) {
@@ -170,6 +172,10 @@ const firstOutputLine = (check: GatekeeperCommandResult): string => {
  * the result so the review pipeline can decide whether to repair or report it first.
  * If bounded project detection cannot prove whether TypeScript applies, the gate fails
  * closed unless the caller explicitly passes the `typescript` override.
+ *
+ * Security note: compiler and linter execution is repository-controlled code execution.
+ * Callers reviewing untrusted checkouts must establish the outer sandbox and credential
+ * boundary; this helper intentionally does not pretend to provide that isolation itself.
  */
 export const runGatekeeper = async (
   options: GatekeeperOptions = {}

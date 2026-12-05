@@ -81,6 +81,8 @@ describe('runtime-ui helpers', () => {
   test('normalizes routes and creates collision-resistant screenshot names', () => {
     expect(normalizeRoute('dashboard')).toBe('/dashboard')
     expect(normalizeRoute('/')).toBe('/')
+    expect(normalizeRoute('//evil.test')).toBe('/evil.test')
+    expect(normalizeRoute('/\\evil.test')).toBe('/evil.test')
     expect(screenshotFileName('/', 'desktop')).toMatch(/^index-desktop-[a-f0-9]{8}\.png$/)
     expect(screenshotFileName('/dashboard?tab=settings', 'mobile')).toMatch(
       /^dashboard-tab-settings-mobile-[a-f0-9]{8}\.png$/
@@ -144,5 +146,25 @@ describe('inspectUI', () => {
     expect(
       bundle.networkErrors.filter((error) => error.type === 'http-error')
     ).toHaveLength(2)
+  })
+
+  test('creates a unique default output directory for each audit', async () => {
+    installBrowserMock()
+    const cwd = mkdtempSync(join(tmpdir(), 'monster-ui-default-output-'))
+
+    const first = await inspectUI('http://127.0.0.1:3099', {
+      cwd,
+      routes: ['/'],
+      settleMs: 0,
+    })
+    const second = await inspectUI('http://127.0.0.1:3099', {
+      cwd,
+      routes: ['/'],
+      settleMs: 0,
+    })
+
+    expect(first.outputDir).not.toBe(second.outputDir)
+    expect(first.outputDir).toContain(join(cwd, '.monster'))
+    expect(second.outputDir).toContain(join(cwd, '.monster'))
   })
 })

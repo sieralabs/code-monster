@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync } from 'node:fs'
-import { mkdir, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { execa, type ResultPromise } from 'execa'
@@ -177,7 +177,7 @@ const executableName = (name: string): string =>
 export const normalizeRoute = (route: string): string => {
   const trimmed = route.trim()
   if (!trimmed) return '/'
-  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  return `/${trimmed.replace(/^[\\/]+/, '')}`
 }
 
 export const screenshotFileName = (
@@ -433,6 +433,12 @@ const formatConsoleLocation = (location: {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
+const createDefaultOutputDir = async (cwd: string): Promise<string> => {
+  const parent = join(cwd, '.monster')
+  await mkdir(parent, { recursive: true })
+  return mkdtemp(join(parent, 'ui-audit-'))
+}
+
 /** Inspect a running UI with Playwright and return a machine-readable audit bundle. */
 export const inspectUI = async (
   baseUrl: string,
@@ -440,7 +446,9 @@ export const inspectUI = async (
 ): Promise<UIAuditBundle> => {
   const started = performance.now()
   const cwd = resolve(options.cwd ?? process.cwd())
-  const outputDir = resolve(options.outputDir ?? join(cwd, '.monster', 'ui-audit'))
+  const outputDir = options.outputDir
+    ? resolve(options.outputDir)
+    : await createDefaultOutputDir(cwd)
   const routes = [
     ...new Set((options.routes ?? MONSTER_CONFIG.uiCheckRoutes).map(normalizeRoute)),
   ]
@@ -569,7 +577,13 @@ export const inspectUI = async (
   }
 }
 
-/** Start the app dev server when needed, inspect it, and always clean the server up. */
+/**
+ * Start the app dev server when needed, inspect it, and always clean the server up.
+ *
+ * Security note: the dev script is repository-controlled code execution. Callers reviewing
+ * untrusted checkouts must establish the outer sandbox and credential boundary; this
+ * helper intentionally does not pretend to provide that isolation itself.
+ */
 export const runRuntimeUIAudit = async (
   options: RuntimeUIOptions = {}
 ): Promise<UIAuditBundle> => {
