@@ -1,7 +1,7 @@
 import { existsSync, readdirSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { execa } from 'execa'
+import { directCommandRunner, type CommandRunner } from './sandbox.js'
 
 export type GatekeeperLanguage = 'typescript' | 'rust'
 export type GatekeeperTool = 'tsc' | 'biome' | 'cargo-clippy'
@@ -45,6 +45,7 @@ export interface GatekeeperOptions {
   rust?: boolean
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
+  commandRunner?: CommandRunner
 }
 
 const IGNORED_DIRECTORIES = new Set([
@@ -111,17 +112,16 @@ const runCommand = async (
   args: string[],
   cwd: string,
   timeoutMs: number,
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv,
+  commandRunner: CommandRunner = directCommandRunner
 ): Promise<GatekeeperCommandResult> => {
   const started = performance.now()
   try {
-    const result = await execa(command, args, {
+    const result = await commandRunner(command, args, {
       cwd,
       env,
-      timeout: timeoutMs,
-      maxBuffer: 32 * 1024 * 1024,
+      timeoutMs,
       preferLocal: true,
-      reject: false,
     })
     const stdout = outputText(result.stdout)
     const stderrOutput = outputText(result.stderr)
@@ -207,7 +207,16 @@ export const runGatekeeper = async (
 
   if (typescriptEnabled) {
     pending.push(
-      runCommand('typescript', 'tsc', 'tsc', ['--noEmit'], cwd, timeoutMs, options.env),
+      runCommand(
+        'typescript',
+        'tsc',
+        'tsc',
+        ['--noEmit'],
+        cwd,
+        timeoutMs,
+        options.env,
+        options.commandRunner
+      ),
       runCommand(
         'typescript',
         'biome',
@@ -215,7 +224,8 @@ export const runGatekeeper = async (
         ['lint', '.'],
         cwd,
         timeoutMs,
-        options.env
+        options.env,
+        options.commandRunner
       )
     )
   } else {
@@ -237,7 +247,8 @@ export const runGatekeeper = async (
         ['clippy', '--', '-D', 'warnings'],
         cwd,
         timeoutMs,
-        options.env
+        options.env,
+        options.commandRunner
       )
     )
   } else {

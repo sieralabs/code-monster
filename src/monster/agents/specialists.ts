@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, isAbsolute, resolve } from 'node:path'
-import { generateObject, type ImagePart } from 'ai'
+import type { ImagePart } from 'ai'
 import { MODELS } from '../config.js'
 import { SpecialistResponseSchema, type Finding } from './schema.js'
+import { generateValidatedObject } from './structured-output.js'
 
 export interface DiffFileContext {
   filePath: string
@@ -469,7 +470,7 @@ const runSpecialist = async (
           }
         : { prompt }
 
-    const { object } = await generateObject({
+    const object = await generateValidatedObject({
       model,
       schema: SpecialistResponseSchema,
       schemaName: 'code_review_findings',

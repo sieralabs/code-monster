@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { MONSTER_CONFIG } from '../config.js'
 import { FindingSchema, type Finding } from './schema.js'
@@ -197,6 +198,22 @@ const isSuppressionLesson = (lesson: string): boolean => {
   return /\bignore\b/i.test(lesson)
 }
 
+const findingFingerprint = (finding: Finding): string =>
+  createHash('sha256')
+    .update(
+      `${finding.file.replaceAll('\\', '/')}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+    )
+    .digest('hex')
+    .slice(0, 16)
+
+const lessonTagValues = (lesson: string): string[] => {
+  const prefix = lesson.match(/^((?:\[[^\]]+\]\s*)+)/)?.[1]
+  if (!prefix) return []
+  return [...prefix.matchAll(/\[([^\]]+)\]/g)].flatMap((match) =>
+    match[1].split(',').map((tag) => tag.trim())
+  )
+}
+
 const matchesLesson = (finding: Finding, lesson: string): boolean => {
   const normalizedFinding = normalizeText(finding.message)
   const normalizedLesson = normalizeText(
@@ -204,6 +221,19 @@ const matchesLesson = (finding: Finding, lesson: string): boolean => {
   )
 
   if (!normalizedFinding || !normalizedLesson) return false
+
+  const tags = lessonTagValues(lesson)
+  if (tags.includes('ignored-finding')) {
+    const fileTag = tags.find((tag) => tag.startsWith('file:'))?.slice(5)
+    const fingerprintTag = tags.find((tag) => tag.startsWith('fingerprint:'))?.slice(12)
+    return (
+      fileTag !== undefined &&
+      decodeURIComponent(fileTag) === normalizePath(finding.file) &&
+      fingerprintTag === findingFingerprint(finding) &&
+      normalizedLesson.startsWith(normalizedFinding)
+    )
+  }
+
   return (
     normalizedFinding === normalizedLesson ||
     normalizedFinding.includes(normalizedLesson) ||

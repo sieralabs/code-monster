@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { extname, join, resolve } from 'node:path'
-import { runFixer, type FixerRunResult } from './agents/fixer.js'
+import { prepareFixWorktree, runFixer, type FixerRunResult } from './agents/fixer.js'
 import { judgeFindings, type JudgeResult } from './agents/judge.js'
 import type { Finding } from './agents/schema.js'
 import {
@@ -14,6 +14,7 @@ import { packContext, type PackedContext } from './context-packer.js'
 import { runGatekeeper, type GatekeeperResult } from './gatekeeper.js'
 import { runRustRuntime, type RustRuntimeResult } from './runtime-rust.js'
 import { runRuntimeUIAudit } from './runtime-ui.js'
+import { createVerificationCommandRunner } from './sandbox.js'
 
 export interface PipelineRuntimeResult {
   ui?: UIAuditBundle
@@ -24,7 +25,7 @@ export interface PipelineRuntimeResult {
 }
 
 export interface PipelineResult {
-  status: 'completed' | 'gatekeeper-blocked'
+  status: 'completed' | 'gatekeeper-blocked' | 'incomplete'
   workspace: string
   gatekeeper: GatekeeperResult
   packedContext?: PackedContext
@@ -123,133 +124,169 @@ export const runPipeline = async (
 ): Promise<PipelineResult> => {
   const workspace = resolve(options.workspace ?? process.cwd())
   const deps = dependencies(options.deps)
-  const gatekeeper = await deps.runGatekeeper({ cwd: workspace })
+  const reviewWorktree = await prepareFixWorktree({
+    workspace,
+    headSha: options.headSha,
+    linkDependencies: true,
+  })
+  const reviewWorkspace = reviewWorktree.path
 
-  if (!gatekeeper.shouldInvokeLLM) {
+  try {
+    const commandRunner = createVerificationCommandRunner({
+      workspace: reviewWorkspace,
+      dependencyWorkspace: workspace,
+    })
+    const gatekeeper = await deps.runGatekeeper({ cwd: reviewWorkspace, commandRunner })
+
+    if (!gatekeeper.shouldInvokeLLM) {
+      return {
+        status: 'gatekeeper-blocked',
+        workspace,
+        gatekeeper,
+        findings: [],
+        reportable: [],
+        critical: [],
+      }
+    }
+
+    const packedContext = await deps.packContext({
+      workspace: reviewWorkspace,
+      baseSha: options.baseSha,
+      headSha: options.headSha,
+    })
+    const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
+    const runtime: PipelineRuntimeResult = { errors: [] }
+
+    const rustFiles = changedFiles.filter((file) => extname(file) === '.rs')
+    const uiDecision =
+      options.runtimeUI === false
+        ? { run: false, reason: 'UI runtime inspection disabled' }
+        : await shouldInspectUI(reviewWorkspace, changedFiles)
+    const runRust = options.runtimeRust !== false && rustFiles.length > 0
+    if (!uiDecision.run) runtime.uiSkippedReason = uiDecision.reason
+    if (!runRust) {
+      runtime.rustSkippedReason =
+        options.runtimeRust === false
+          ? 'Rust runtime inspection disabled'
+          : 'No Rust files changed'
+    }
+
+    const [uiResult, rustResult] = await Promise.all([
+      uiDecision.run
+        ? deps
+            .runRuntimeUIAudit({
+              cwd: reviewWorkspace,
+              routes: options.uiRoutes ?? MONSTER_CONFIG.uiCheckRoutes,
+              port: MONSTER_CONFIG.devServerPort,
+            })
+            .then(
+              (bundle) => ({ bundle }),
+              (error: unknown) => ({ error: errorMessage(error) })
+            )
+        : Promise.resolve(null),
+      runRust
+        ? deps
+            .runRustRuntime({
+              cwd: reviewWorkspace,
+              changedFiles: rustFiles,
+              commandRunner,
+            })
+            .then(
+              (result) => ({ result }),
+              (error: unknown) => ({ error: errorMessage(error) })
+            )
+        : Promise.resolve(null),
+    ])
+
+    if (uiResult && 'bundle' in uiResult) runtime.ui = uiResult.bundle
+    if (uiResult && 'error' in uiResult) {
+      runtime.errors.push({ stage: 'runtime-ui', error: uiResult.error })
+    }
+    if (rustResult && 'result' in rustResult) runtime.rust = rustResult.result
+    if (rustResult && 'error' in rustResult) {
+      runtime.errors.push({ stage: 'runtime-rust', error: rustResult.error })
+    }
+
+    const runtimeEvidence = {
+      ui: runtime.ui
+        ? {
+            passed: runtime.ui.passed,
+            routes: runtime.ui.routes,
+            screenshotCount: runtime.ui.screenshots.length,
+            consoleErrorCount: runtime.ui.consoleErrors.length,
+            pageErrorCount: runtime.ui.pageErrors.length,
+            networkErrorCount: runtime.ui.networkErrors.length,
+          }
+        : { skipped: runtime.uiSkippedReason },
+      rust: runtime.rust
+        ? {
+            passed: runtime.rust.passed,
+            skipped: runtime.rust.skipped,
+            reason: runtime.rust.reason,
+            affectedModules: runtime.rust.affectedModules,
+            requiresFullRun: runtime.rust.requiresFullRun,
+            failureSummary: runtime.rust.failureSummary,
+          }
+        : { skipped: runtime.rustSkippedReason },
+      errors: runtime.errors.map((error) => ({
+        stage: error.stage,
+        error: `${error.stage} failed before producing audit evidence`,
+      })),
+    }
+    const specialistContext = {
+      ...packedContext,
+      prompt: `${packedContext.prompt}
+
+## Runtime evidence
+
+\`\`\`json
+${JSON.stringify(runtimeEvidence, null, 2)}
+\`\`\``,
+      runtime,
+    }
+    const specialists = await deps.runSpecialists(specialistContext, {
+      uiAudit: runtime.ui,
+    })
+    const judge = deps.judgeFindings(specialists.findings, {
+      workspace,
+      packedContext: specialistContext,
+      gatekeeper,
+    })
+    const specialistErrors = [
+      specialists.rust.error,
+      specialists.typescript.error,
+      specialists.uiVision.error,
+    ].filter((error): error is string => Boolean(error))
+    const incomplete = specialistErrors.length > 0
+
+    const fixer =
+      !incomplete && options.fix !== false && judge.shouldAutoFix
+        ? await deps.runFixer({
+            workspace,
+            findings: judge.autoFixable,
+            packedContext: specialistContext,
+            headSha: options.headSha,
+            changedFiles,
+            interactive: options.interactive,
+          })
+        : undefined
+
     return {
-      status: 'gatekeeper-blocked',
+      status: incomplete ? 'incomplete' : 'completed',
       workspace,
       gatekeeper,
-      findings: [],
-      reportable: [],
-      critical: [],
+      packedContext,
+      runtime,
+      specialists,
+      judge,
+      fixer,
+      findings: specialists.findings,
+      reportable: judge.reportable,
+      critical: judge.reportable.filter(
+        (finding) => finding.severity >= MONSTER_CONFIG.minSeverityToAutoFix
+      ),
     }
-  }
-
-  const packedContext = await deps.packContext({
-    workspace,
-    baseSha: options.baseSha,
-    headSha: options.headSha,
-  })
-  const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
-  const runtime: PipelineRuntimeResult = { errors: [] }
-
-  const rustFiles = changedFiles.filter((file) => extname(file) === '.rs')
-  const uiDecision =
-    options.runtimeUI === false
-      ? { run: false, reason: 'UI runtime inspection disabled' }
-      : await shouldInspectUI(workspace, changedFiles)
-  const runRust = options.runtimeRust !== false && rustFiles.length > 0
-  if (!uiDecision.run) runtime.uiSkippedReason = uiDecision.reason
-  if (!runRust) {
-    runtime.rustSkippedReason =
-      options.runtimeRust === false
-        ? 'Rust runtime inspection disabled'
-        : 'No Rust files changed'
-  }
-
-  const [uiResult, rustResult] = await Promise.all([
-    uiDecision.run
-      ? deps
-          .runRuntimeUIAudit({
-            cwd: workspace,
-            routes: options.uiRoutes ?? MONSTER_CONFIG.uiCheckRoutes,
-            port: MONSTER_CONFIG.devServerPort,
-          })
-          .then(
-            (bundle) => ({ bundle }),
-            (error: unknown) => ({ error: errorMessage(error) })
-          )
-      : Promise.resolve(null),
-    runRust
-      ? deps.runRustRuntime({ cwd: workspace, changedFiles: rustFiles }).then(
-          (result) => ({ result }),
-          (error: unknown) => ({ error: errorMessage(error) })
-        )
-      : Promise.resolve(null),
-  ])
-
-  if (uiResult && 'bundle' in uiResult) runtime.ui = uiResult.bundle
-  if (uiResult && 'error' in uiResult) {
-    runtime.errors.push({ stage: 'runtime-ui', error: uiResult.error })
-  }
-  if (rustResult && 'result' in rustResult) runtime.rust = rustResult.result
-  if (rustResult && 'error' in rustResult) {
-    runtime.errors.push({ stage: 'runtime-rust', error: rustResult.error })
-  }
-
-  const runtimeEvidence = {
-    ui: runtime.ui
-      ? {
-          passed: runtime.ui.passed,
-          routes: runtime.ui.routes,
-          screenshotCount: runtime.ui.screenshots.length,
-          consoleErrorCount: runtime.ui.consoleErrors.length,
-          pageErrorCount: runtime.ui.pageErrors.length,
-          networkErrorCount: runtime.ui.networkErrors.length,
-        }
-      : { skipped: runtime.uiSkippedReason },
-    rust: runtime.rust
-      ? {
-          passed: runtime.rust.passed,
-          skipped: runtime.rust.skipped,
-          reason: runtime.rust.reason,
-          affectedModules: runtime.rust.affectedModules,
-          requiresFullRun: runtime.rust.requiresFullRun,
-          failureSummary: runtime.rust.failureSummary,
-        }
-      : { skipped: runtime.rustSkippedReason },
-    errors: runtime.errors,
-  }
-  const specialistContext = {
-    ...packedContext,
-    prompt: `${packedContext.prompt}\n\n## Runtime evidence\n\n\`\`\`json\n${JSON.stringify(runtimeEvidence, null, 2)}\n\`\`\``,
-    runtime,
-  }
-  const specialists = await deps.runSpecialists(specialistContext, {
-    uiAudit: runtime.ui,
-  })
-  const judge = deps.judgeFindings(specialists.findings, {
-    workspace,
-    packedContext: specialistContext,
-    gatekeeper,
-  })
-
-  const fixer =
-    options.fix !== false && judge.shouldAutoFix
-      ? await deps.runFixer({
-          workspace,
-          findings: judge.autoFixable,
-          packedContext: specialistContext,
-          headSha: options.headSha,
-          changedFiles,
-          interactive: options.interactive,
-        })
-      : undefined
-
-  return {
-    status: 'completed',
-    workspace,
-    gatekeeper,
-    packedContext,
-    runtime,
-    specialists,
-    judge,
-    fixer,
-    findings: specialists.findings,
-    reportable: judge.reportable,
-    critical: judge.reportable.filter(
-      (finding) => finding.severity >= MONSTER_CONFIG.minSeverityToAutoFix
-    ),
+  } finally {
+    await reviewWorktree.cleanup()
   }
 }

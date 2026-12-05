@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks'
 import { execa, type ResultPromise } from 'execa'
 import { chromium } from 'playwright'
 import { MONSTER_CONFIG } from './config.js'
+import { safeChildEnvironment } from './sandbox.js'
 
 export interface UIAuditViewport {
   name: 'desktop' | 'mobile'
@@ -362,7 +363,7 @@ export const startDevServer = async (
   const child = execa(plan.command, plan.args, {
     cwd,
     env: {
-      ...options.env,
+      ...safeChildEnvironment(options.env),
       HOST: 'localhost',
       PORT: String(port),
     },

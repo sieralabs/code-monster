@@ -93,6 +93,13 @@ const summarizeResult = (result: PipelineResult) => ({
   },
   reportable: result.reportable,
   critical: result.critical,
+  specialistErrors: result.specialists
+    ? [
+        result.specialists.rust.error,
+        result.specialists.typescript.error,
+        result.specialists.uiVision.error,
+      ].filter((error): error is string => Boolean(error))
+    : undefined,
   suppressed: result.judge?.suppressed.map((entry) => ({
     finding: entry.finding,
     reason: entry.reason,
@@ -129,6 +136,16 @@ const printHumanResult = (result: PipelineResult): void => {
   console.log(`Gatekeeper: ${result.gatekeeper.passed ? 'passed' : 'failed'}`)
   for (const failure of result.gatekeeper.failureSummary) {
     console.log(`  ${failure}`)
+  }
+  if (result.specialists) {
+    for (const specialist of [
+      result.specialists.rust,
+      result.specialists.typescript,
+      result.specialists.uiVision,
+    ]) {
+      if (specialist.error)
+        console.log(`${specialist.specialist} specialist error: review incomplete`)
+    }
   }
 
   if (result.runtime) {
@@ -185,6 +202,7 @@ const runReview = async (args: ParsedArgs): Promise<number> => {
     printHumanResult(result)
   }
 
+  if (result.status !== 'completed') return 1
   return result.critical.length > 0 ? 1 : 0
 }
 
@@ -207,7 +225,17 @@ do
     *)
       base=$(git merge-base "$local_sha" "$1/HEAD" 2>/dev/null)
       if [ -z "$base" ]; then
-        base=$(git rev-parse "$local_sha^" 2>/dev/null) || continue
+        base=$(git merge-base "$local_sha" "$1/main" 2>/dev/null)
+      fi
+      if [ -z "$base" ]; then
+        base=$(git merge-base "$local_sha" "$1/master" 2>/dev/null)
+      fi
+      if [ -z "$base" ]; then
+        base=$(git hash-object -t tree /dev/null 2>/dev/null)
+      fi
+      if [ -z "$base" ]; then
+        echo "code-monster: cannot establish review baseline" >&2
+        exit 1
       fi
       ;;
   esac
@@ -226,9 +254,20 @@ const gitOutput = async (workspace: string, args: string[]): Promise<string> => 
 }
 
 const installPrePushHook = async (workspace: string, force: boolean): Promise<string> => {
-  const commonDirOutput = await gitOutput(workspace, ['rev-parse', '--git-common-dir'])
-  const commonDir = resolve(workspace, commonDirOutput)
-  const hooksDir = join(commonDir, 'hooks')
+  const configuredHooksPath = await execa(
+    'git',
+    ['-C', workspace, 'config', '--get', 'core.hooksPath'],
+    { reject: false }
+  )
+  let hooksDir: string
+  if (configuredHooksPath.exitCode === 0 && configuredHooksPath.stdout.trim()) {
+    const topLevel = await gitOutput(workspace, ['rev-parse', '--show-toplevel'])
+    hooksDir = resolve(topLevel, configuredHooksPath.stdout.trim())
+  } else {
+    const commonDirOutput = await gitOutput(workspace, ['rev-parse', '--git-common-dir'])
+    const commonDir = resolve(workspace, commonDirOutput)
+    hooksDir = join(commonDir, 'hooks')
+  }
   const hookPath = join(hooksDir, 'pre-push')
   await mkdir(hooksDir, { recursive: true })
 
@@ -248,12 +287,15 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
       hookBlock
     )
   } else if (existing.trim()) {
-    if (!force && !existing.startsWith('#!/bin/sh')) {
+    if (!force) {
       throw new Error(
-        `Refusing to modify non-shell pre-push hook at ${hookPath}; use --force`
+        `Refusing to compose with existing pre-push hook at ${hookPath}; use --force to replace it after backup`
       )
     }
-    next = `${existing.endsWith('\n') ? existing : `${existing}\n`}\n${hookBlock}`
+    const backupPath = `${hookPath}.pre-monster-backup`
+    await writeFile(backupPath, existing, 'utf8')
+    await chmod(backupPath, 0o755)
+    next = hookBlock
   } else {
     next = hookBlock
   }

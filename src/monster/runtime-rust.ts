@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { execa } from 'execa'
+import { directCommandRunner, type CommandRunner } from './sandbox.js'
 
 export interface RustModuleResolution {
   /** Rust test-name filters in module-path form, for example `foo::bar`. */
@@ -22,6 +22,7 @@ export interface RustRuntimeOptions {
   extraArgs?: string[]
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
+  commandRunner?: CommandRunner
 }
 
 export interface RustRuntimeResult {
@@ -732,12 +733,10 @@ export const runRustRuntime = async (
   ]
 
   try {
-    const result = await execa('cargo', args, {
+    const result = await (options.commandRunner ?? directCommandRunner)('cargo', args, {
       cwd,
       env: options.env,
-      timeout: timeoutMs,
-      maxBuffer: 32 * 1024 * 1024,
-      reject: false,
+      timeoutMs,
     })
     const stdout = outputText(result.stdout)
     const stderrOutput = outputText(result.stderr)

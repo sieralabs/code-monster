@@ -1,31 +1,42 @@
-import { execFile } from 'node:child_process'
+import { randomUUID, createHash } from 'node:crypto'
 import {
-  appendFile,
-  copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
 } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { createInterface } from 'node:readline/promises'
-import { promisify } from 'node:util'
-import { generateObject } from 'ai'
 import { execa } from 'execa'
 import { z } from 'zod'
 import { MODELS, MONSTER_CONFIG } from '../config.js'
+import { captureReviewState } from '../context-packer.js'
 import { runGatekeeper, type GatekeeperResult } from '../gatekeeper.js'
 import { appendLesson } from '../memory.js'
 import { runRustRuntime } from '../runtime-rust.js'
+import {
+  createVerificationCommandRunner,
+  directCommandRunner,
+  type CommandRunner,
+} from '../sandbox.js'
 import { formatPackedContext, type PackedContextInput } from './specialists.js'
 import type { Finding } from './schema.js'
-
-const execFileAsync = promisify(execFile)
+import { generateValidatedObject } from './structured-output.js'
 
 export interface PatchGenerationInput {
   finding: Finding
@@ -62,6 +73,8 @@ export interface VerifyFixInput {
   finding: Finding
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
+  changedFiles?: readonly string[]
+  dependencyWorkspace?: string
 }
 
 export interface FixVerification {
@@ -163,21 +176,6 @@ const gitRawOrThrow = async (cwd: string, args: string[]): Promise<string> => {
 const gitOrThrow = async (cwd: string, args: string[]): Promise<string> =>
   (await gitRawOrThrow(cwd, args)).trim()
 
-const readStagedFile = async (
-  workspace: string,
-  file: string
-): Promise<Buffer | null> => {
-  try {
-    const result = (await execFileAsync('git', ['-C', workspace, 'show', `:${file}`], {
-      encoding: 'buffer',
-      maxBuffer: 32 * 1024 * 1024,
-    })) as unknown as { stdout: Buffer }
-    return result.stdout
-  } catch {
-    return null
-  }
-}
-
 const resolveInside = (root: string, file: string): string => {
   const target = resolve(root, file)
   const offset = relative(root, target)
@@ -202,41 +200,25 @@ const linkDependencyDirectory = async (
   }
 }
 
-const copyReviewState = async (
-  workspace: string,
-  worktree: string,
-  files: readonly string[]
-): Promise<void> => {
-  for (const file of new Set(files)) {
-    const staged = await readStagedFile(workspace, file)
-    const target = resolveInside(worktree, file)
-    if (staged) {
-      await mkdir(dirname(target), { recursive: true })
-      await writeFile(target, staged)
-      continue
-    }
-
-    const source = resolveInside(workspace, file)
-    if (existsSync(source)) {
-      await mkdir(dirname(target), { recursive: true })
-      await copyFile(source, target)
-    } else {
-      await rm(target, { force: true })
-    }
-  }
-}
-
-/** Create a detached, temporary worktree and capture the exact pre-fix tree. */
+/** Create a detached, temporary worktree and materialize the exact captured review tree. */
 export const prepareFixWorktree = async (options: {
   workspace: string
   headSha?: string
-  changedFiles?: readonly string[]
+  linkDependencies?: boolean
 }): Promise<PreparedFixWorktree> => {
   const workspace = resolve(options.workspace)
   const parent = await mkdtemp(join(tmpdir(), 'monster-fixer-'))
   const worktree = join(parent, 'repo')
 
   try {
+    const reviewTree = options.headSha
+      ? await gitOrThrow(workspace, [
+          'rev-parse',
+          '--verify',
+          `${options.headSha}^{tree}`,
+        ])
+      : (await captureReviewState({ workspace })).scanTree
+
     await gitOrThrow(workspace, [
       'worktree',
       'add',
@@ -244,18 +226,17 @@ export const prepareFixWorktree = async (options: {
       worktree,
       options.headSha ?? 'HEAD',
     ])
+    await gitOrThrow(worktree, ['read-tree', reviewTree])
+    await gitOrThrow(worktree, ['checkout-index', '-f', '-a'])
+    await gitOrThrow(worktree, ['clean', '-fdx'])
 
-    if (!options.headSha && options.changedFiles && options.changedFiles.length > 0) {
-      await copyReviewState(workspace, worktree, options.changedFiles)
+    if (options.linkDependencies !== false) {
+      await linkDependencyDirectory(workspace, worktree, 'node_modules')
     }
-    await linkDependencyDirectory(workspace, worktree, 'node_modules')
-
-    await gitOrThrow(worktree, ['add', '-A'])
-    const baselineTree = await gitOrThrow(worktree, ['write-tree'])
 
     return {
       path: worktree,
-      baselineTree,
+      baselineTree: reviewTree,
       cleanup: async () => {
         await gitResult(workspace, ['worktree', 'remove', '--force', worktree])
         await rm(parent, { recursive: true, force: true }).catch(() => {})
@@ -272,13 +253,11 @@ export const prepareFixWorktree = async (options: {
 
 const resetWorktreeToBaseline = async (
   worktree: string,
-  baselineTree: string,
-  workspace: string
+  baselineTree: string
 ): Promise<void> => {
   await gitOrThrow(worktree, ['read-tree', baselineTree])
   await gitOrThrow(worktree, ['checkout-index', '-f', '-a'])
   await gitOrThrow(worktree, ['clean', '-fdx'])
-  await linkDependencyDirectory(workspace, worktree, 'node_modules')
 }
 
 /** Extract a unified diff when a model wraps it in prose or a markdown fence. */
@@ -345,15 +324,13 @@ const GeneratedPatchSchema = z.strictObject({
 
 /** Generate a candidate unified diff with the configured reasoning model. */
 export const generateFixPatch: PatchGenerator = async (input) => {
-  const { object } = await generateObject({
+  return generateValidatedObject({
     model: MODELS.reasoning,
     schema: GeneratedPatchSchema,
     schemaName: 'verified_code_fix',
     schemaDescription: 'A minimal unified-diff fix for one correctness finding',
     prompt: buildPatchPrompt(input),
   })
-
-  return object
 }
 
 const executableName = (name: string): string =>
@@ -365,16 +342,15 @@ const runTestCommand = async (
   args: string[],
   cwd: string,
   timeoutMs: number,
-  env?: NodeJS.ProcessEnv
+  env?: NodeJS.ProcessEnv,
+  commandRunner: CommandRunner = directCommandRunner
 ): Promise<RelatedTestResult> => {
   const started = performance.now()
-  const result = await execa(command, args, {
+  const result = await commandRunner(command, args, {
     cwd,
     env,
-    timeout: timeoutMs,
-    maxBuffer: 32 * 1024 * 1024,
+    timeoutMs,
     preferLocal: true,
-    reject: false,
   })
   const stdout = outputText(result.stdout)
   const stderrOutput = outputText(result.stderr)
@@ -427,7 +403,7 @@ const hasDependency = (packageJson: PackageJsonForTests, name: string): boolean 
 
 const typeScriptTestCommand = (
   packageJson: PackageJsonForTests,
-  file: string
+  files: readonly string[]
 ): { command: string; args: string[] } | null => {
   const testScript = packageJson.scripts?.test
   if (!testScript) return null
@@ -435,68 +411,99 @@ const typeScriptTestCommand = (
   if (testScript.includes('vitest') || hasDependency(packageJson, 'vitest')) {
     return {
       command: executableName('npx'),
-      args: ['vitest', 'run', '--related', file],
+      args: ['vitest', 'related', '--run', ...files],
     }
   }
   if (testScript.includes('jest') || hasDependency(packageJson, 'jest')) {
     return {
       command: executableName('npx'),
-      args: ['jest', '--runInBand', '--findRelatedTests', file],
+      args: ['jest', '--runInBand', '--findRelatedTests', ...files],
     }
   }
   return { command: executableName('npm'), args: ['test'] }
 }
 
-const runRelatedTests = async (input: VerifyFixInput): Promise<RelatedTestResult[]> => {
-  const file = input.finding.file
+const unique = (values: readonly string[]): string[] => [...new Set(values)]
+
+const runRelatedTests = async (
+  input: VerifyFixInput,
+  commandRunner: CommandRunner
+): Promise<RelatedTestResult[]> => {
   const timeoutMs = input.timeoutMs ?? 120_000
-  if (extname(file) === '.rs') {
+  const files = unique(
+    input.changedFiles && input.changedFiles.length > 0
+      ? input.changedFiles
+      : [input.finding.file]
+  )
+  const rustFiles = files.filter((file) => extname(file) === '.rs')
+  const typeScriptFiles = files.filter((file) =>
+    ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts'].includes(extname(file))
+  )
+  const results: RelatedTestResult[] = []
+
+  if (rustFiles.length > 0) {
     const result = await runRustRuntime({
       cwd: input.cwd,
-      changedFiles: [file],
+      changedFiles: rustFiles,
       timeoutMs,
       env: input.env,
+      commandRunner,
     })
-    return [
-      {
-        kind: 'rust',
-        command: result.command,
-        args: result.args,
-        passed: result.passed || result.skipped,
-        skipped: result.skipped,
-        reason: result.reason,
-        exitCode: result.exitCode,
-        stdout: result.stdout,
-        stderr: result.stderr,
-        durationMs: result.durationMs,
-      },
-    ]
+    results.push({
+      kind: 'rust',
+      command: result.command,
+      args: result.args,
+      passed: result.passed || result.skipped,
+      skipped: result.skipped,
+      reason: result.reason,
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      durationMs: result.durationMs,
+    })
   }
 
-  if (!['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts'].includes(extname(file))) {
-    return [skippedTest('typescript', 'No TypeScript or JavaScript test target')]
+  if (typeScriptFiles.length > 0) {
+    const packageJson = await readPackageJson(input.cwd)
+    if (!packageJson) {
+      results.push(skippedTest('typescript', 'No package.json found'))
+    } else {
+      const plan = typeScriptTestCommand(packageJson, typeScriptFiles)
+      if (!plan) {
+        results.push(skippedTest('typescript', 'No test script found'))
+      } else {
+        results.push(
+          await runTestCommand(
+            'typescript',
+            plan.command,
+            plan.args,
+            input.cwd,
+            timeoutMs,
+            input.env,
+            commandRunner
+          )
+        )
+      }
+    }
   }
 
-  const packageJson = await readPackageJson(input.cwd)
-  if (!packageJson) return [skippedTest('typescript', 'No package.json found')]
-  const plan = typeScriptTestCommand(packageJson, file)
-  if (!plan) return [skippedTest('typescript', 'No test script found')]
-
-  return [
-    await runTestCommand(
-      'typescript',
-      plan.command,
-      plan.args,
-      input.cwd,
-      timeoutMs,
-      input.env
-    ),
-  ]
+  if (results.length === 0) {
+    return [skippedTest('typescript', 'No TypeScript, JavaScript, or Rust test target')]
+  }
+  return results
 }
 
 /** Verify a candidate fix with compile/lint gates and the closest available tests. */
 export const verifyFixWithGates: FixVerifier = async (input) => {
-  const gatekeeper = await runGatekeeper({ cwd: input.cwd, env: input.env })
+  const commandRunner = createVerificationCommandRunner({
+    workspace: input.cwd,
+    dependencyWorkspace: input.dependencyWorkspace,
+  })
+  const gatekeeper = await runGatekeeper({
+    cwd: input.cwd,
+    env: input.env,
+    commandRunner,
+  })
   if (!gatekeeper.passed) {
     return {
       passed: false,
@@ -506,7 +513,7 @@ export const verifyFixWithGates: FixVerifier = async (input) => {
     }
   }
 
-  const tests = await runRelatedTests(input)
+  const tests = await runRelatedTests(input, commandRunner)
   const failedTests = tests.filter((test) => !test.passed && !test.skipped)
   return {
     passed: failedTests.length === 0,
@@ -551,10 +558,60 @@ const createInteractivePrompter = (): FixerPrompt => {
   }
 }
 
-const writePatchFile = async (patchPath: string, patch: string): Promise<void> => {
+const writePatchArtifact = async (
+  patchPath: string,
+  patches: readonly string[]
+): Promise<void> => {
   await mkdir(dirname(patchPath), { recursive: true })
-  await appendFile(patchPath, patch.endsWith('\n') ? patch : `${patch}\n`, 'utf8')
+  const temporaryPath = join(
+    dirname(patchPath),
+    `.${basename(patchPath)}.${process.pid}.${randomUUID()}.tmp`
+  )
+  try {
+    await writeFile(temporaryPath, patches.join(''), { encoding: 'utf8', mode: 0o600 })
+    await rename(temporaryPath, patchPath)
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => {})
+    throw error
+  }
 }
+
+const unquoteGitPath = (path: string): string =>
+  path.startsWith('"') && path.endsWith('"') ? path.slice(1, -1) : path
+
+export const filesChangedByPatch = (patch: string): string[] => {
+  const files: string[] = []
+  for (const line of patch.split('\n')) {
+    if (!line.startsWith('diff --git ')) continue
+    const separator = line.indexOf(' b/')
+    if (separator === -1) continue
+    files.push(unquoteGitPath(line.slice(separator + 3).trim()))
+  }
+  return [...new Set(files.filter((file) => file && file !== '/dev/null'))]
+}
+
+const validatePatchPaths = (patch: string): void => {
+  const files = filesChangedByPatch(patch)
+  if (files.length === 0)
+    throw new Error('Generated patch did not identify a destination file')
+  for (const file of files) {
+    const normalized = file.replaceAll('\\', '/')
+    if (
+      normalized.startsWith('/') ||
+      normalized.split('/').includes('..') ||
+      normalized.split('/').includes('.git') ||
+      normalized.includes('\0')
+    ) {
+      throw new Error(`Generated patch contains an unsafe path: ${file}`)
+    }
+  }
+}
+
+const sanitizeModelText = (text: string, maxLength = 2_000): string =>
+  text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/\b(?:sk|xox[baprs]|ghp|github_pat|eyJ)[A-Za-z0-9._-]{8,}\b/g, '[redacted]')
+    .slice(0, maxLength)
 
 const feedbackForAttempt = (attempt: FixAttempt): string => {
   if (attempt.error) return attempt.error
@@ -571,6 +628,14 @@ const applyPatchToWorkspace = async (
   await gitOrThrow(workspace, ['apply', '--whitespace=nowarn', patchFile])
 }
 
+export const findingFingerprint = (finding: Finding): string =>
+  createHash('sha256')
+    .update(
+      `${finding.file.replaceAll('\\', '/')}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+    )
+    .digest('hex')
+    .slice(0, 16)
+
 const ignoreFinding = async (
   workspace: string,
   finding: Finding,
@@ -579,18 +644,27 @@ const ignoreFinding = async (
   const reasonTag = reason.replaceAll(',', ';').replaceAll('[', '(').replaceAll(']', ')')
   await appendLesson(workspace, {
     text: `${finding.message} is a false positive; do not report it.`,
-    tags: ['ignored-finding', `reason:${reasonTag}`],
+    tags: [
+      'ignored-finding',
+      `file:${encodeURIComponent(finding.file.replaceAll('\\', '/'))}`,
+      `fingerprint:${findingFingerprint(finding)}`,
+      `reason:${reasonTag}`,
+    ],
   })
 }
 
 /**
  * Generate, verify, export, and optionally apply fixes for critical findings.
- * Every candidate is isolated in a temporary linked worktree before verification.
+ * Candidates are cumulative in one isolated worktree so the exported artifact is
+ * a coherent patch series rather than independent alternatives.
  */
 export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> => {
   const workspace = resolve(options.workspace ?? process.cwd())
   const patchPath = options.patchPath ?? '/tmp/monster.patch'
   const maxRetries = options.maxRetries ?? MONSTER_CONFIG.maxFixRetries
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new Error('maxRetries must be a non-negative integer')
+  }
   const maxAttempts = maxRetries + 1
   const generatePatch = options.generatePatch ?? generateFixPatch
   const verifyFix = options.verifyFix ?? verifyFixWithGates
@@ -598,11 +672,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
     (finding) => finding.severity >= MONSTER_CONFIG.minSeverityToAutoFix
   )
   const results: FixerFindingResult[] = []
-
-  if (critical.length > 0) {
-    await mkdir(dirname(patchPath), { recursive: true })
-    await writeFile(patchPath, '', 'utf8')
-  }
+  const verifiedPatches: string[] = []
 
   const interactive = options.interactive ?? Boolean(process.stdin.isTTY)
   const ownsPrompter = interactive && !options.prompter
@@ -610,39 +680,47 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
     ? (options.prompter ?? createInteractivePrompter())
     : undefined
 
+  let prepared: PreparedFixWorktree | undefined
   try {
+    if (critical.length > 0) {
+      prepared = await prepareFixWorktree({
+        workspace,
+        headSha: options.headSha,
+        linkDependencies: false,
+      })
+    }
+
+    let currentTree = prepared?.baselineTree ?? ''
     for (const finding of critical) {
+      if (!prepared) throw new Error('Fix worktree was not prepared')
+      const preFindingTree = currentTree
       const attempts: FixAttempt[] = []
       let verifiedPatch: string | undefined
       let verifiedExplanation: string | undefined
-      let prepared: PreparedFixWorktree | undefined
+      let verifiedChangedFiles: string[] = []
+      let candidateTree: string | undefined
 
-      try {
-        prepared = await prepareFixWorktree({
-          workspace,
-          headSha: options.headSha,
-          changedFiles:
-            options.changedFiles && options.changedFiles.length > 0
-              ? options.changedFiles
-              : [finding.file],
+      const filePath = resolveInside(prepared.path, finding.file)
+      const fileStat = existsSync(filePath) ? await lstat(filePath) : undefined
+      if (fileStat && !fileStat.isFile()) {
+        attempts.push({
+          attempt: 0,
+          verified: false,
+          error: 'Finding path is not a regular file in the reviewed tree',
         })
-        const filePath = resolveInside(prepared.path, finding.file)
+      } else {
         const fileContent = existsSync(filePath) ? await readFile(filePath, 'utf8') : ''
 
         for (let attemptNumber = 1; attemptNumber <= maxAttempts; attemptNumber++) {
           const feedback =
             attempts.length > 0
-              ? feedbackForAttempt(attempts[attempts.length - 1])
+              ? sanitizeModelText(feedbackForAttempt(attempts[attempts.length - 1]))
               : undefined
           const attempt: FixAttempt = { attempt: attemptNumber, verified: false }
 
           try {
             if (attemptNumber > 1) {
-              await resetWorktreeToBaseline(
-                prepared.path,
-                prepared.baselineTree,
-                workspace
-              )
+              await resetWorktreeToBaseline(prepared.path, currentTree)
             }
             const generated = await generatePatch({
               finding,
@@ -654,6 +732,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
               maxAttempts,
             })
             const patch = extractUnifiedDiff(generated.patch)
+            validatePatchPaths(patch)
             attempt.patch = patch
             attempt.explanation = generated.explanation
 
@@ -661,16 +740,31 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
               dirname(prepared.path),
               `candidate-${attemptNumber}.patch`
             )
-            await writeFile(candidatePath, patch, 'utf8')
+            await writeFile(candidatePath, patch, { encoding: 'utf8', mode: 0o600 })
             await gitOrThrow(prepared.path, ['apply', '--check', candidatePath])
             await gitOrThrow(prepared.path, ['apply', candidatePath])
+            await gitOrThrow(prepared.path, ['add', '-A'])
+            const patchCandidateTree = await gitOrThrow(prepared.path, ['write-tree'])
+            const changedFiles = filesChangedByPatch(patch)
 
             const verification = await verifyFix({
               cwd: prepared.path,
               finding,
               timeoutMs: options.testTimeoutMs,
+              changedFiles,
+              dependencyWorkspace: workspace,
             })
             attempt.verification = verification
+
+            await gitOrThrow(prepared.path, ['add', '-A'])
+            const postVerificationTree = await gitOrThrow(prepared.path, ['write-tree'])
+            if (postVerificationTree !== patchCandidateTree) {
+              attempt.error = 'verification modified the candidate tree'
+              attempt.verified = false
+              attempts.push(attempt)
+              continue
+            }
+
             attempt.verified = verification.passed
             if (!verification.passed) {
               attempt.error =
@@ -679,15 +773,13 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
               continue
             }
 
-            await gitOrThrow(prepared.path, ['add', '-A'])
-            const fixedTree = await gitOrThrow(prepared.path, ['write-tree'])
             const exportedPatchOutput = await gitRawOrThrow(prepared.path, [
               'diff',
               '--no-color',
               '--src-prefix=a/',
               '--dst-prefix=b/',
-              prepared.baselineTree,
-              fixedTree,
+              currentTree,
+              patchCandidateTree,
             ])
             const exportedPatch = exportedPatchOutput.endsWith('\n')
               ? exportedPatchOutput
@@ -700,27 +792,30 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
 
             verifiedPatch = exportedPatch
             verifiedExplanation = generated.explanation
+            verifiedChangedFiles = changedFiles
+            candidateTree = patchCandidateTree
             attempts.push(attempt)
-            await writePatchFile(patchPath, exportedPatch)
             break
           } catch (error) {
             attempt.error = errorMessage(error)
             attempts.push(attempt)
           }
         }
-      } catch (error) {
-        attempts.push({ attempt: 0, verified: false, error: errorMessage(error) })
       }
 
-      if (!verifiedPatch) {
+      if (!verifiedPatch || !candidateTree) {
         results.push({ finding, status: 'failed', attempts, patchPath })
-        if (prepared) await prepared.cleanup()
+        if (prepared && currentTree !== preFindingTree) {
+          currentTree = preFindingTree
+        }
+        await resetWorktreeToBaseline(prepared.path, currentTree).catch(() => {})
         continue
       }
 
       let status: FixerFindingStatus = 'verified'
       let applyError: string | undefined
       let ignoreReason: string | undefined
+      let includeInSeries = true
 
       if (interactive && prompter) {
         const decision = await prompter.decide({
@@ -730,12 +825,18 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
         })
         if (decision === 'apply') {
           try {
-            await applyPatchToWorkspace(
-              workspace,
-              verifiedPatch,
-              dirname(prepared?.path ?? patchPath)
-            )
+            await applyPatchToWorkspace(workspace, verifiedPatch, dirname(prepared.path))
+            const postApplyVerification = await verifyFix({
+              cwd: workspace,
+              finding,
+              timeoutMs: options.testTimeoutMs,
+              changedFiles: verifiedChangedFiles,
+              dependencyWorkspace: workspace,
+            })
             status = 'applied'
+            if (!postApplyVerification.passed) {
+              applyError = `applied, but live workspace verification failed: ${postApplyVerification.failureSummary.join('; ')}`
+            }
           } catch (error) {
             applyError = errorMessage(error)
           }
@@ -743,7 +844,16 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
           ignoreReason = await prompter.reason(finding)
           await ignoreFinding(workspace, finding, ignoreReason)
           status = 'ignored'
+          includeInSeries = false
         }
+      }
+
+      if (includeInSeries) {
+        verifiedPatches.push(verifiedPatch)
+        currentTree = candidateTree
+      } else {
+        currentTree = preFindingTree
+        await resetWorktreeToBaseline(prepared.path, currentTree)
       }
 
       results.push({
@@ -755,9 +865,13 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
         applyError,
         ignoreReason,
       })
-      if (prepared) await prepared.cleanup()
+    }
+
+    if (critical.length > 0) {
+      await writePatchArtifact(patchPath, verifiedPatches)
     }
   } finally {
+    if (prepared) await prepared.cleanup()
     if (ownsPrompter) prompter?.close?.()
   }
 

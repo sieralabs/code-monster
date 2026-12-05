@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +16,21 @@ const workspace = (): string => {
   writeFileSync(
     join(directory, 'package.json'),
     JSON.stringify({ scripts: { dev: 'node server.js' } })
+  )
+  execFileSync('git', ['init'], { cwd: directory, stdio: 'ignore' })
+  execFileSync('git', ['add', '-A'], { cwd: directory })
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=Test User',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      'initial',
+    ],
+    { cwd: directory, stdio: 'ignore' }
   )
   return directory
 }
