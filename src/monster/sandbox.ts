@@ -147,9 +147,13 @@ export const spawnSandboxedProcess = (
   const overlayUpper = join(overlayBase, 'upper')
   const overlayWork = join(overlayBase, 'work')
   const dependencyMirror = join(overlayBase, 'deps')
+  const dependencyUpper = join(overlayBase, 'deps-upper')
+  const dependencyWork = join(overlayBase, 'deps-work')
   mkdirSync(overlayUpper, { recursive: true, mode: 0o700 })
   mkdirSync(overlayWork, { recursive: true, mode: 0o700 })
   mkdirSync(dependencyMirror, { recursive: true, mode: 0o700 })
+  mkdirSync(dependencyUpper, { recursive: true, mode: 0o700 })
+  mkdirSync(dependencyWork, { recursive: true, mode: 0o700 })
 
   const script = `
 set -eu
@@ -165,10 +169,7 @@ mkdir -p /tmp/node_modules
 mount --bind "$MONSTER_SANDBOX_NODE" /mnt
 mount -o remount,bind,ro /mnt
 if [ "$MONSTER_SANDBOX_HAS_DEPS" = "1" ]; then
-  mount --bind "$MONSTER_SANDBOX_DEPMIRROR" /tmp/node_modules
-  mount -o remount,bind,ro /tmp/node_modules
-  mkdir -p /tmp/node_modules/.vite 2>/dev/null || true
-  mount -t tmpfs tmpfs /tmp/node_modules/.vite 2>/dev/null || true
+  mount -t overlay overlay -o lowerdir="$MONSTER_SANDBOX_DEPMIRROR",upperdir="$MONSTER_SANDBOX_DEPUPPER",workdir="$MONSTER_SANDBOX_DEPWORK" /tmp/node_modules
 fi
 if [ -d "$MONSTER_SANDBOX_CARGO" ]; then
   mount --bind "$MONSTER_SANDBOX_CARGO" /media
@@ -190,7 +191,7 @@ if [ -d "$MONSTER_SANDBOX_BUN" ]; then
 else
   mount -t tmpfs tmpfs /run
 fi
-unset MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN
+unset MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN MONSTER_SANDBOX_DEPUPPER MONSTER_SANDBOX_DEPWORK
 cd /tmp
 exec "$@"
 `
@@ -235,6 +236,8 @@ exec "$@"
         MONSTER_SANDBOX_WORK: overlayWork,
         MONSTER_SANDBOX_HAS_DEPS: existsSync(dependencySource) ? '1' : '0',
         MONSTER_SANDBOX_BUN: join(home, '.bun'),
+        MONSTER_SANDBOX_DEPUPPER: dependencyUpper,
+        MONSTER_SANDBOX_DEPWORK: dependencyWork,
       },
     }
   )
