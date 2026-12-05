@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { execa } from 'execa'
 
 export interface CommandExecutionRequest {
@@ -119,6 +120,31 @@ const overlayLockfileChanges = (directory: string): string[] => {
   return changes
 }
 
+const overlayChangedPaths = (directory: string): string[] => {
+  const changes: string[] = []
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name)
+      if (entry.isDirectory()) walk(path)
+      else changes.push(path)
+    }
+  }
+  if (existsSync(directory)) walk(directory)
+  return changes
+}
+
+const trackedFiles = (workspace: string): Set<string> => {
+  try {
+    const stdout = execFileSync('git', ['-C', workspace, 'ls-files'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return new Set(stdout.split('\n').filter(Boolean))
+  } catch {
+    return new Set()
+  }
+}
+
 interface SandboxLaunchOptions {
   workspace: string
   dependencyWorkspace?: string
@@ -169,6 +195,7 @@ export const spawnSandboxedProcess = (
   mkdirSync(dependencyWork, { recursive: true, mode: 0o700 })
   const sandboxRoot = join(overlayBase, 'root')
   mkdirSync(sandboxRoot, { recursive: true, mode: 0o700 })
+  const trackedBeforeRun = trackedFiles(source)
 
   const script = `
 set -eu
@@ -198,7 +225,10 @@ if [ "$MONSTER_SANDBOX_HAS_DEPS" = "1" ]; then
 fi
 mount -t tmpfs tmpfs "$ROOT/media"
 mkdir -p "$ROOT/media/bin" "$ROOT/media/lib" "$ROOT/media/libexec" "$ROOT/media/registry"
-if [ -n "$MONSTER_SANDBOX_RUSTBIN" ] && [ -d "$MONSTER_SANDBOX_RUSTBIN" ]; then
+if [ -d "$MONSTER_SANDBOX_CARGO/bin" ]; then
+  mount --bind "$MONSTER_SANDBOX_CARGO/bin" "$ROOT/media/bin"
+  mount -o remount,bind,ro "$ROOT/media/bin"
+elif [ -n "$MONSTER_SANDBOX_RUSTBIN" ] && [ -d "$MONSTER_SANDBOX_RUSTBIN" ]; then
   mount --bind "$MONSTER_SANDBOX_RUSTBIN" "$ROOT/media/bin"
   mount -o remount,bind,ro "$ROOT/media/bin"
   for component in lib libexec; do
@@ -207,9 +237,6 @@ if [ -n "$MONSTER_SANDBOX_RUSTBIN" ] && [ -d "$MONSTER_SANDBOX_RUSTBIN" ]; then
       mount -o remount,bind,ro "$ROOT/media/$component"
     fi
   done
-elif [ -d "$MONSTER_SANDBOX_CARGO/bin" ]; then
-  mount --bind "$MONSTER_SANDBOX_CARGO/bin" "$ROOT/media/bin"
-  mount -o remount,bind,ro "$ROOT/media/bin"
 fi
 if [ -d "$MONSTER_SANDBOX_CARGO/registry" ]; then
   mount --bind "$MONSTER_SANDBOX_CARGO/registry" "$ROOT/media/registry"
@@ -241,13 +268,15 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
 `
 
   const bunHome = join(home, '.bun')
-  const sandboxCommand = options.command.startsWith(`${nodeRoot}/`)
-    ? `/mnt/${options.command.slice(nodeRoot.length + 1)}`
-    : options.command.startsWith(`${cargoHome}/`)
-      ? `/media/${options.command.slice(cargoHome.length + 1)}`
-      : options.command.startsWith(`${bunHome}/`)
-        ? `/run/${options.command.slice(bunHome.length + 1)}`
-        : options.command
+  const sandboxCommand = options.command.startsWith(`${source}/`)
+    ? `/tmp/${relative(source, options.command).replaceAll('\\', '/')}`
+    : options.command.startsWith(`${nodeRoot}/`)
+      ? `/mnt/${options.command.slice(nodeRoot.length + 1)}`
+      : options.command.startsWith(`${cargoHome}/`)
+        ? `/media/${options.command.slice(cargoHome.length + 1)}`
+        : options.command.startsWith(`${bunHome}/`)
+          ? `/run/${options.command.slice(bunHome.length + 1)}`
+          : options.command
 
   const sandboxArgs = options.args.map((argument) =>
     argument.startsWith(`${source}/`)
@@ -259,6 +288,7 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
     '/usr/bin/unshare',
     [
       options.network === true ? '-Urmfp' : '-Urmfpn',
+      '--kill-child',
       'sh',
       '-c',
       script,
@@ -291,11 +321,19 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
     }
   )
   const sandboxLockfileChanges: string[] = []
+  const sandboxTrackedChanges: string[] = []
   ;(child as unknown as { sandboxLockfileChanges: string[] }).sandboxLockfileChanges =
     sandboxLockfileChanges
+  ;(child as unknown as { sandboxTrackedChanges: string[] }).sandboxTrackedChanges =
+    sandboxTrackedChanges
   child
     .finally(async () => {
       sandboxLockfileChanges.push(...overlayLockfileChanges(overlayUpper))
+      sandboxTrackedChanges.push(
+        ...overlayChangedPaths(overlayUpper)
+          .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
+          .filter((path) => trackedBeforeRun.has(path))
+      )
       await execa('rm', ['-rf', overlayBase], { reject: false })
     })
     .catch(() => {})
@@ -332,6 +370,17 @@ export const createVerificationCommandRunner = (options: {
     const result = await child
     const lockfileChanges = (child as unknown as { sandboxLockfileChanges?: string[] })
       .sandboxLockfileChanges
+    const trackedChanges = (child as unknown as { sandboxTrackedChanges?: string[] })
+      .sandboxTrackedChanges
+    if (trackedChanges?.length) {
+      return {
+        ...result,
+        failed: true,
+        exitCode: result.exitCode ?? 1,
+        stderr: `${outputText(result.stderr)}
+verification modified tracked files: ${trackedChanges.join(', ')}`.trim(),
+      }
+    }
     if (!lockfileChanges?.length) return result
     return {
       ...result,
