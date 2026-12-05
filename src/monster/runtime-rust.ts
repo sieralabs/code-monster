@@ -197,11 +197,13 @@ const readCargoTargets = (manifest: string): CargoTargetInfo => {
     const line = stripTomlComment(rawLine).trim()
     if (!line) continue
 
-    if (/^\[\s*lib\s*\]$/.test(line)) {
+    if (/^\[\s*["']?lib["']?\s*\]$/.test(line)) {
       section = 'lib'
       continue
     }
-    const tableTarget = line.match(/^\[\[\s*(bin|test|bench|example)\s*\]\]$/)?.[1]
+    const tableTarget = line.match(
+      /^\[\[\s*["']?(bin|test|bench|example)["']?\s*\]\]$/
+    )?.[1]
     if (tableTarget) {
       section = tableTarget as 'bin' | 'test' | 'bench' | 'example'
       continue
@@ -391,6 +393,20 @@ const INACTIVE_TEST_CFG_PATTERN = /#\s*\[\s*cfg\s*\(\s*not\s*\(\s*test\s*\)\s*\)
 const TEST_CFG_ATTR_PATH_PATTERN =
   /#\s*\[\s*cfg_attr\s*\(\s*test\s*,\s*path\s*=\s*"((?:\\.|[^"\\])*)"\s*\)\s*\]/
 
+const matchesOutsideStrings = (
+  pattern: RegExp,
+  text: string,
+  absoluteOffset: number,
+  stringRanges: Array<[number, number]>
+): RegExpMatchArray[] => {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
+  const globalPattern = new RegExp(pattern.source, flags)
+  return [...text.matchAll(globalPattern)].filter((match) => {
+    const position = absoluteOffset + (match.index ?? 0)
+    return !stringRanges.some(([start, end]) => position >= start && position < end)
+  })
+}
+
 const parseModuleDeclarations = (source: string): ModuleDeclarationScan => {
   const scan = scanRustSource(source)
   const depths = nestingDepths(scan.text, scan.stringRanges)
@@ -408,26 +424,30 @@ const parseModuleDeclarations = (source: string): ModuleDeclarationScan => {
       continue
     }
     const attributes = match.groups?.attributes ?? ''
-    const conditionalAttributeCount = (
-      attributes.match(CONDITIONAL_ATTRIBUTE_COUNT_PATTERN) ?? []
+    const attributeMatches = (pattern: RegExp): RegExpMatchArray[] =>
+      matchesOutsideStrings(pattern, attributes, matchIndex, scan.stringRanges)
+    const conditionalAttributeCount = attributeMatches(
+      CONDITIONAL_ATTRIBUTE_COUNT_PATTERN
     ).length
     const hasConditionalAttributes = conditionalAttributeCount > 0
-    const activeInTests = ACTIVE_TEST_CFG_PATTERN.test(attributes)
-    const inactiveInTests = INACTIVE_TEST_CFG_PATTERN.test(attributes)
-    const testPathMatch = attributes.match(TEST_CFG_ATTR_PATH_PATTERN)
+    const activeInTests = attributeMatches(ACTIVE_TEST_CFG_PATTERN).length > 0
+    const inactiveInTests = attributeMatches(INACTIVE_TEST_CFG_PATTERN).length > 0
+    const testPathMatch = attributeMatches(TEST_CFG_ATTR_PATH_PATTERN)[0]
     if (inactiveInTests && conditionalAttributeCount === 1) continue
     const hasOnlyKnownTestCfg =
       !hasConditionalAttributes ||
-      (conditionalAttributeCount === 1 && (activeInTests || testPathMatch !== null))
+      (conditionalAttributeCount === 1 && (activeInTests || testPathMatch !== undefined))
     if (hasConditionalAttributes && !hasOnlyKnownTestCfg) {
       indeterminate = true
       continue
     }
-    const pathMatch = attributes.match(PATH_ATTRIBUTE_PATTERN)
+    const pathMatch = attributeMatches(PATH_ATTRIBUTE_PATTERN)[0]
     const configuredPath = testPathMatch?.[1] ?? pathMatch?.[1]
-    const hasUnsupportedPathAttribute = /#\s*\[\s*path\s*=/.test(attributes) && !pathMatch
+    const hasUnsupportedPathAttribute =
+      attributeMatches(/#\s*\[\s*path\s*=/).length > 0 && !pathMatch
     const hasUnsupportedCfgAttrPath =
-      /#\s*\[\s*cfg_attr\s*\([\s\S]*?path\s*=/.test(attributes) && !testPathMatch
+      attributeMatches(/#\s*\[\s*cfg_attr\s*\([\s\S]*?path\s*=/).length > 0 &&
+      !testPathMatch
     if (hasUnsupportedPathAttribute || hasUnsupportedCfgAttrPath) {
       indeterminate = true
       continue

@@ -452,6 +452,7 @@ export const inspectUI = async (
   ]
   const navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000
   const settleMs = options.settleMs ?? 500
+  const selectedOrigin = new URL(baseUrl).origin
 
   const screenshots: UIAuditScreenshot[] = []
   const consoleErrors: UIConsoleError[] = []
@@ -518,18 +519,32 @@ export const inspectUI = async (
             })
           })
 
+          let foreignOrigin = false
           try {
             await page.goto(new URL(route, baseUrl).toString(), {
               waitUntil: 'load',
               timeout: navigationTimeoutMs,
             })
             await page.waitForTimeout(settleMs)
+            if (new URL(page.url()).origin !== selectedOrigin) {
+              foreignOrigin = true
+              pageErrors.push({
+                route,
+                viewport: viewport.name,
+                message: `Navigation redirected to unexpected origin: ${page.url()}`,
+              })
+            }
           } catch (error) {
             pageErrors.push({
               route,
               viewport: viewport.name,
               message: `Navigation failed: ${errorMessage(error)}`,
             })
+          }
+
+          if (foreignOrigin) {
+            await page.close()
+            continue
           }
 
           const path = join(outputDir, screenshotFileName(route, viewport.name))

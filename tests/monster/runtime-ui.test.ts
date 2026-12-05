@@ -19,7 +19,7 @@ vi.mock('playwright', () => ({
 
 type Handler = (value: unknown) => void
 
-const makePage = () => {
+const makePage = (finalUrl = 'http://127.0.0.1:3099/') => {
   const handlers = new Map<string, Handler[]>()
   const page: any = {
     on: vi.fn((event: string, handler: Handler) => {
@@ -53,17 +53,18 @@ const makePage = () => {
       })
     }),
     waitForTimeout: vi.fn(async () => {}),
+    url: vi.fn(() => finalUrl),
     screenshot: vi.fn(async () => {}),
     close: vi.fn(async () => {}),
   }
   return page
 }
 
-const installBrowserMock = () => {
+const installBrowserMock = (finalUrl?: string) => {
   const pages: any[] = []
   const context = {
     newPage: vi.fn(async () => {
-      const page = makePage()
+      const page = makePage(finalUrl)
       pages.push(page)
       return page
     }),
@@ -147,6 +148,24 @@ describe('inspectUI', () => {
     expect(
       bundle.networkErrors.filter((error) => error.type === 'http-error')
     ).toHaveLength(2)
+  })
+
+  test('fails closed without screenshots when navigation redirects to another origin', async () => {
+    installBrowserMock('http://evil.test/')
+    const outputDir = mkdtempSync(join(tmpdir(), 'monster-ui-audit-'))
+
+    const bundle = await inspectUI('http://127.0.0.1:3099', {
+      routes: ['/'],
+      outputDir,
+      settleMs: 0,
+    })
+
+    expect(bundle.passed).toBe(false)
+    expect(bundle.screenshots).toEqual([])
+    const redirectErrors = bundle.pageErrors.filter((error) =>
+      error.message.includes('unexpected origin')
+    )
+    expect(redirectErrors).toHaveLength(2)
   })
 
   test('creates a unique default output directory for each audit', async () => {

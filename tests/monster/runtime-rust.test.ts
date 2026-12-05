@@ -185,6 +185,29 @@ describe('rustModuleForFile', () => {
     expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
   })
 
+  test('does not treat attribute-like doc string contents as cfg attributes', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
+      'src/lib.rs':
+        '#[doc = "#[cfg(not(test))]"]\n#[path = "shared.rs"]\nmod documented;\nmod shared;\n',
+      'src/shared.rs': '',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
+  })
+
+  test('recognizes quoted Cargo target tables before narrowing', () => {
+    const cwd = writeRustFixture({
+      'Cargo.toml':
+        '[package]\nname = "fixture"\nversion = "0.1.0"\n\n[["bin"]]\npath = "src/entry.rs"\n',
+      'src/lib.rs': '#[path = "shared.rs"]\nmod lib_side;\n',
+      'src/entry.rs': '#[path = "shared.rs"]\nmod bin_side;\n',
+      'src/shared.rs': '',
+    })
+
+    expect(rustModuleForFile('src/shared.rs', cwd)).toBeUndefined()
+  })
+
   test('widens files that are not reachable through module declarations', () => {
     const cwd = writeRustFixture({
       'Cargo.toml': '[package]\nname = "fixture"\nversion = "0.1.0"\n',
