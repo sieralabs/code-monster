@@ -7,6 +7,14 @@ import {
   resolveQaLeadModel,
 } from '../../src/common/models'
 
+const TOKEN_ROUTER_URL = 'https://api.tokenrouter.com/v1'
+/** Dummy key value for tests — not a real credential. */
+const TEST_VALUE = 'dummy-test-value'
+const MONSTER_ENV = {
+  MONSTER_API_KEY: TEST_VALUE,
+  MONSTER_BASE_URL: TOKEN_ROUTER_URL,
+}
+
 describe('resolveModel (review + mention)', () => {
   it('defaults, reads SHIPPIE_MODEL, and honours the override', () => {
     expect(resolveModel({})).toBe(DEFAULT_MODEL)
@@ -15,34 +23,43 @@ describe('resolveModel (review + mention)', () => {
     expect(resolveModel({ SHIPPIE_MODEL: '' })).toBe(DEFAULT_MODEL) // empty env is treated as unset
   })
 
-  it('uses the Monster BYOK provider when MONSTER_API_KEY is set', () => {
-    expect(resolveModel({ MONSTER_API_KEY: 'k' })).toBe('monster/deepseek-flash')
+  it('uses the Monster BYOK provider when the key and base URL are set', () => {
+    expect(resolveModel(MONSTER_ENV)).toBe('monster/deepseek-flash')
     expect(
       resolveModel({
-        MONSTER_API_KEY: 'k',
+        ...MONSTER_ENV,
         MONSTER_MODEL_FAST: 'deepseek/deepseek-v4.1-flash-1017-free',
       })
     ).toBe('monster/deepseek/deepseek-v4.1-flash-1017-free')
     // A custom base URL does not change the specifier (it is the registration).
     expect(
       resolveModel({
-        MONSTER_API_KEY: 'k',
+        MONSTER_API_KEY: TEST_VALUE,
         MONSTER_BASE_URL: 'https://api.tokenrouter.com/v1',
       })
     ).toBe('monster/deepseek-flash')
+    // A key without a base URL does not opt into Monster (no silent DeepSeek
+    // default for a key that might belong to another provider).
+    expect(resolveModel({ MONSTER_API_KEY: TEST_VALUE })).toBe(DEFAULT_MODEL)
   })
 
-  it('precedence: override > MONSTER_API_KEY > SHIPPIE_MODEL > default', () => {
-    // Monster wins over SHIPPIE_MODEL.
-    expect(resolveModel({ MONSTER_API_KEY: 'k', SHIPPIE_MODEL: 'x/y' })).toBe(
-      'monster/deepseek-flash'
+  it('precedence: override > SHIPPIE_MODEL > MONSTER_API_KEY > default', () => {
+    // SHIPPIE_MODEL wins over Monster: the GitHub Action's MODEL input lands
+    // in SHIPPIE_MODEL, so a key that also configures the Monster CLI must
+    // never silently override an operator's explicit review model.
+    expect(resolveModel({ ...MONSTER_ENV, SHIPPIE_MODEL: 'x/y' })).toBe('x/y')
+    // Monster wins when no explicit model is configured.
+    expect(resolveModel(MONSTER_ENV)).toBe('monster/deepseek-flash')
+    // An explicit override still wins over everything.
+    expect(resolveModel({ ...MONSTER_ENV, SHIPPIE_MODEL: 'x/y' }, 'over/ride')).toBe(
+      'over/ride'
     )
-    // An explicit override still wins over Monster.
+    // An explicit monster/... override resolves (the provider is registered
+    // up front, before the override check).
     expect(
-      resolveModel({ MONSTER_API_KEY: 'k', SHIPPIE_MODEL: 'x/y' }, 'over/ride')
-    ).toBe('over/ride')
+      resolveModel(MONSTER_ENV, 'monster/deepseek/deepseek-v4.1-flash-1017-free')
+    ).toBe('monster/deepseek/deepseek-v4.1-flash-1017-free')
     // An empty Monster key is treated as unset.
-    expect(resolveModel({ MONSTER_API_KEY: '' })).toBe(DEFAULT_MODEL)
     expect(resolveModel({ MONSTER_API_KEY: '', SHIPPIE_MODEL: 'x/y' })).toBe('x/y')
   })
 })
