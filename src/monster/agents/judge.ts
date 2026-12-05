@@ -32,6 +32,7 @@ export interface GatekeeperResult {
   languages: GatekeeperLanguage[]
   checks: GatekeeperCommandResult[]
   skippedChecks: GatekeeperSkippedCheck[]
+  blockingReasons: string[]
   failureSummary: string[]
   durationMs: number
 }

@@ -188,6 +188,7 @@ describe('judgeFindings', () => {
         languages: ['typescript'],
         checks: [],
         skippedChecks: [],
+        blockingReasons: [],
         failureSummary: ['tsc failed'],
         durationMs: 10,
       },
