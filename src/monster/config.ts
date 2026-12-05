@@ -8,7 +8,7 @@ const openaiCompatible = createOpenAI({
 export const MODELS = {
   fast: openaiCompatible(process.env.MONSTER_MODEL_FAST ?? 'deepseek-chat'),
   reasoning: openaiCompatible(process.env.MONSTER_MODEL_REASONING ?? 'deepseek-reasoner'),
-  vision: openaiCompatible(process.env.MONSTER_MODEL_VISION ?? 'deepseek-chat'),
+  vision: openaiCompatible(process.env.MONSTER_MODEL_VISION ?? 'deepseek-flash'),
 }
 
 export const MONSTER_CONFIG = {

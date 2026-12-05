@@ -34,7 +34,7 @@ model roles, all configurable through environment variables (`src/monster/config
 | API key    | `MONSTER_API_KEY`       | — (required)       |
 | Fast       | `MONSTER_MODEL_FAST`    | `deepseek-chat`    |
 | Reasoning  | `MONSTER_MODEL_REASONING` | `deepseek-reasoner` |
-| Vision     | `MONSTER_MODEL_VISION`  | `deepseek-chat`    |
+| Vision     | `MONSTER_MODEL_VISION`  | `deepseek-flash`   |
 
 Any endpoint that speaks the OpenAI chat-completions API (DeepSeek, OpenRouter, OpenAI, vLLM,
 Ollama, LM Studio, …) works by setting `MONSTER_BASE_URL` and `MONSTER_API_KEY`.

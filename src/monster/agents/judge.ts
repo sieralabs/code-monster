@@ -207,7 +207,8 @@ const matchesLesson = (finding: Finding, lesson: string): boolean => {
   return (
     normalizedFinding === normalizedLesson ||
     normalizedFinding.includes(normalizedLesson) ||
-    jaccardSimilarity(finding.message, normalizedLesson) >= 0.6
+    (lessonScopeCompatible(finding, normalizedLesson) &&
+      jaccardSimilarity(finding.message, normalizedLesson) >= 0.6)
   )
 }
 
@@ -272,6 +273,13 @@ const defectTokens = (text: string): Set<string> => {
       .filter((token) => !GENERIC_FINDING_TOKENS.has(token))
       .map((token) => DEFECT_TOKEN_SYNONYMS.get(token) ?? token)
   )
+}
+
+const lessonScopeCompatible = (finding: Finding, normalizedLesson: string): boolean => {
+  const findingTokens = defectTokens(finding.message)
+  const lessonTokens = defectTokens(normalizedLesson)
+
+  return [...lessonTokens].every((token) => findingTokens.has(token))
 }
 
 const tokenDifference = (left: Set<string>, right: Set<string>): Set<string> => {
@@ -415,7 +423,7 @@ export const judgeFindings = (
     thresholds,
     gatekeeperPassed: passed,
     shouldInvokeLLM: options.gatekeeper?.shouldInvokeLLM ?? true,
-    shouldAutoFix: autoFixable.length > 0,
+    shouldAutoFix: passed && autoFixable.length > 0,
   }
 }
 

@@ -151,6 +151,17 @@ describe('judgeFindings', () => {
     expect(result.reportable).toHaveLength(1)
   })
 
+  it('does not suppress application defects under generated-code lessons', () => {
+    const result = judgeFindings(
+      [finding({ message: 'Unhandled promise rejection in application client code' })],
+      {
+        lessons: '- Ignore unhandled promise rejection in generated client code.',
+      }
+    )
+
+    expect(result.reportable).toHaveLength(1)
+  })
+
   it('does not suppress a correctness defect merely because it mentions a typo', () => {
     const result = judgeFindings([
       finding({
@@ -206,6 +217,24 @@ describe('judgeFindings', () => {
 
     expect(result.gatekeeperPassed).toBe(false)
     expect(result.reportable).toHaveLength(1)
+  })
+
+  it('disables auto-fix when the gatekeeper blocks', () => {
+    const result = judgeFindings([finding({ severity: 9 })], {
+      gatekeeper: {
+        passed: false,
+        shouldInvokeLLM: false,
+        languages: ['typescript'],
+        checks: [],
+        skippedChecks: [],
+        blockingReasons: ['Incomplete TypeScript project detection'],
+        failureSummary: [],
+        durationMs: 10,
+      },
+    })
+
+    expect(result.autoFixable).toHaveLength(1)
+    expect(result.shouldAutoFix).toBe(false)
   })
 
   it('sorts reportable findings by descending severity', () => {
