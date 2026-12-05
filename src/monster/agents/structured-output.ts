@@ -60,6 +60,29 @@ ${jsonInstruction}`,
               }),
         }
 
-  const { object } = await callGenerateObject(input)
-  return options.schema.parse(object)
+  let lastError: unknown
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let object: unknown
+    try {
+      object = (await callGenerateObject(input)).object
+    } catch (error) {
+      if (
+        !(
+          error instanceof Error && error.constructor.name === 'NoObjectGeneratedError'
+        ) ||
+        attempt === 1
+      )
+        throw error
+      lastError = error
+      continue
+    }
+
+    try {
+      return options.schema.parse(object)
+    } catch (error) {
+      if (attempt === 1) throw error
+      lastError = error
+    }
+  }
+  throw lastError
 }
