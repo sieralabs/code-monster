@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { execa } from 'execa'
 import { runPipeline, type PipelineResult } from './pipeline.js'
@@ -407,9 +408,17 @@ export const main = async (argv = process.argv.slice(2)): Promise<number> => {
   }
 }
 
-const isDirectEntrypoint =
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+const isDirectEntrypoint = (() => {
+  if (process.argv[1] === undefined) return false
+  try {
+    return (
+      realpathSync(resolve(process.argv[1])) ===
+      realpathSync(fileURLToPath(import.meta.url))
+    )
+  } catch {
+    return false
+  }
+})()
 
 if (isDirectEntrypoint) {
   void main().then((code) => {
