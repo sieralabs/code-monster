@@ -271,7 +271,7 @@ const gitOutput = async (workspace: string, args: string[]): Promise<string> => 
 const installPrePushHook = async (workspace: string, force: boolean): Promise<string> => {
   const configuredHooksPath = await execa(
     'git',
-    ['-C', workspace, 'config', '--get', 'core.hooksPath'],
+    ['-C', workspace, 'config', '--type=path', '--get', 'core.hooksPath'],
     { reject: false }
   )
   const hooksPathScope = await execa(
@@ -288,21 +288,20 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     const commonDir = resolve(workspace, commonDirOutput)
     hooksDir = join(commonDir, 'hooks')
   }
-  if (
-    configuredHooksPath.exitCode === 0 &&
-    hooksPathScope.exitCode === 0 &&
-    !hooksPathScope.stdout.startsWith('local') &&
-    !force
-  ) {
+  if (configuredHooksPath.exitCode === 0 && !force) {
     const topLevel = await gitOutput(workspace, ['rev-parse', '--show-toplevel'])
     const relativeHooksDir = relative(topLevel, hooksDir)
-    if (
+    const outsideRepository =
       relativeHooksDir === '..' ||
       relativeHooksDir.startsWith(`..${sep}`) ||
       isAbsolute(relativeHooksDir)
-    ) {
+    const sharedAbsolutePath =
+      hooksPathScope.exitCode === 0 &&
+      !hooksPathScope.stdout.startsWith('local') &&
+      isAbsolute(configuredHooksPath.stdout.trim())
+    if (outsideRepository || sharedAbsolutePath) {
       throw new Error(
-        `Refusing to modify shared core.hooksPath at ${hooksDir}; use --force only if this installation should affect every repository using it`
+        `Refusing to modify core.hooksPath at ${hooksDir}; use --force only if this installation should affect locations outside this repository`
       )
     }
   }
