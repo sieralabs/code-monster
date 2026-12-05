@@ -20,18 +20,36 @@ import { registerProvider } from '@flue/runtime'
 export const MONSTER_PROVIDER_ID = 'monster'
 
 export const DEFAULT_MONSTER_BASE_URL = 'https://api.deepseek.com/v1'
-export const DEFAULT_MONSTER_FAST_MODEL = 'deepseek-chat'
+/**
+ * Default fast model. `deepseek-chat` was retired by DeepSeek on 24 Jul 2026
+ * (and `deepseek-v4-flash` itself was retired 10 Sep 2026, redirecting to
+ * `deepseek-flash`), so the default is the current canonical name.
+ */
+export const DEFAULT_MONSTER_FAST_MODEL = 'deepseek-flash'
 
-/** Context window (tokens) for the Monster provider's models. */
-export const MONSTER_CONTEXT_WINDOW = 1_000_000
-/** Default max output tokens for the Monster provider's models. */
-export const MONSTER_MAX_TOKENS = 65_536
+/** Default context window (tokens) for the Monster provider's models. */
+export const DEFAULT_MONSTER_CONTEXT_WINDOW = 1_000_000
+/**
+ * Default max output tokens for the Monster provider's models. Kept at 32,768
+ * (not higher) because the harness sends this as the request's output budget,
+ * and several models cap output at 32,768 (e.g. GPT-4.1 mini) — a larger
+ * default would make their requests reject. Raise it per-endpoint with
+ * `MONSTER_MAX_TOKENS` when the model supports more.
+ */
+export const DEFAULT_MONSTER_MAX_TOKENS = 32_768
 
 type Env = Record<string, string | undefined>
 
 /** First value that is neither undefined nor empty (env vars are often set to ""). */
 const firstSet = (...vals: (string | undefined)[]): string | undefined =>
   vals.find((v) => v !== undefined && v !== '')
+
+/** Parse a positive integer env var; returns undefined when unset or invalid. */
+const parsePositiveInt = (raw: string | undefined): number | undefined => {
+  if (raw === undefined || raw === '') return undefined
+  const value = Number.parseInt(raw, 10)
+  return Number.isFinite(value) && value > 0 ? value : undefined
+}
 
 export const monsterApiKey = (env: Env): string | undefined =>
   firstSet(env.MONSTER_API_KEY)
@@ -41,6 +59,12 @@ export const monsterBaseUrl = (env: Env): string =>
 
 export const monsterFastModel = (env: Env): string =>
   firstSet(env.MONSTER_MODEL_FAST) ?? DEFAULT_MONSTER_FAST_MODEL
+
+export const monsterContextWindow = (env: Env): number =>
+  parsePositiveInt(env.MONSTER_CONTEXT_WINDOW) ?? DEFAULT_MONSTER_CONTEXT_WINDOW
+
+export const monsterMaxTokens = (env: Env): number =>
+  parsePositiveInt(env.MONSTER_MAX_TOKENS) ?? DEFAULT_MONSTER_MAX_TOKENS
 
 /**
  * Register the Monster provider (when `MONSTER_API_KEY` is set) and return the
@@ -55,8 +79,8 @@ export const monsterModelSpecifier = (env: Env = process.env): string | undefine
     api: 'openai-completions',
     baseUrl: monsterBaseUrl(env),
     apiKey,
-    contextWindow: MONSTER_CONTEXT_WINDOW,
-    maxTokens: MONSTER_MAX_TOKENS,
+    contextWindow: monsterContextWindow(env),
+    maxTokens: monsterMaxTokens(env),
   })
   return `${MONSTER_PROVIDER_ID}/${monsterFastModel(env)}`
 }

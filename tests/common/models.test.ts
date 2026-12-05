@@ -16,7 +16,7 @@ describe('resolveModel (review + mention)', () => {
   })
 
   it('uses the Monster BYOK provider when MONSTER_API_KEY is set', () => {
-    expect(resolveModel({ MONSTER_API_KEY: 'k' })).toBe('monster/deepseek-chat')
+    expect(resolveModel({ MONSTER_API_KEY: 'k' })).toBe('monster/deepseek-flash')
     expect(
       resolveModel({
         MONSTER_API_KEY: 'k',
@@ -29,13 +29,13 @@ describe('resolveModel (review + mention)', () => {
         MONSTER_API_KEY: 'k',
         MONSTER_BASE_URL: 'https://api.tokenrouter.com/v1',
       })
-    ).toBe('monster/deepseek-chat')
+    ).toBe('monster/deepseek-flash')
   })
 
   it('precedence: override > MONSTER_API_KEY > SHIPPIE_MODEL > default', () => {
     // Monster wins over SHIPPIE_MODEL.
     expect(resolveModel({ MONSTER_API_KEY: 'k', SHIPPIE_MODEL: 'x/y' })).toBe(
-      'monster/deepseek-chat'
+      'monster/deepseek-flash'
     )
     // An explicit override still wins over Monster.
     expect(
