@@ -58,7 +58,7 @@ const sandboxEnvironment = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const allowed: NodeJS.ProcessEnv = {
     HOME: '/tmp',
     TMPDIR: '/tmp',
-    PATH: '/run/.monster-runtime/node/bin:/run/.monster-runtime/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    PATH: '/run/node_modules/.bin:/run/.monster-runtime/node/bin:/run/.monster-runtime/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
     LANG: process.env.LANG ?? 'C.UTF-8',
     CI: process.env.CI,
     npm_config_cache: '/tmp/.npm',
