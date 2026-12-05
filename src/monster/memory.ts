@@ -1,5 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export const AI_LESSONS_FILE = '.ai-lessons.md'
@@ -138,8 +147,23 @@ const appendLessonNow = async (
   if (!text) {
     throw new Error('Cannot append an empty lesson')
   }
+  if (input.date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+    throw new Error('Lesson date must use YYYY-MM-DD')
+  }
+  const tags = (input.tags ?? []).map((tag) => tag.trim()).filter(Boolean)
+  if (tags.some((tag) => tag.includes(',') || tag.includes('[') || tag.includes(']'))) {
+    throw new Error('Lesson tags cannot contain commas or brackets')
+  }
 
   const filePath = memoryFilePath(workspace, fileName)
+  try {
+    if ((await lstat(filePath)).isSymbolicLink()) {
+      throw new Error('Cannot append lessons through a symlink')
+    }
+  } catch (error) {
+    if (!isNotFoundError(error)) throw error
+  }
+
   let markdown = ''
   try {
     markdown = await readFile(filePath, 'utf8')
@@ -157,7 +181,7 @@ const appendLessonNow = async (
   const appendedLesson: LessonEntry = {
     text,
     date: input.date ?? now.toISOString().slice(0, 10),
-    tags: (input.tags ?? []).map((tag) => tag.trim()).filter(Boolean),
+    tags,
   }
 
   if (duplicate) {
@@ -171,7 +195,7 @@ const appendLessonNow = async (
     next += '\n'
   }
 
-  next += `${formatLesson({ ...input, text }, now)}\n`
+  next += `${formatLesson({ ...input, text, tags }, now)}\n`
   await writeFileAtomic(filePath, next)
 
   return { appended: true, filePath, lesson: appendedLesson }

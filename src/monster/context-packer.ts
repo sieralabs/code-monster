@@ -96,6 +96,8 @@ export const buildContextDiffArgs = (
     '-C',
     options.workspace,
     'diff',
+    '--no-color',
+    '--no-textconv',
     '--diff-filter=AMRT',
     `-U${CONTEXT_DIFF_LINES}`,
     '--src-prefix=a/',
@@ -113,7 +115,10 @@ export const buildContextDiffArgs = (
   return args
 }
 
-const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+const EMPTY_TREES: Record<string, string> = {
+  sha1: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  sha256: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
+}
 
 export interface ReviewCapture {
   diffBase: string
@@ -156,23 +161,49 @@ export const captureReviewState = async (
     throw new Error('baseSha and headSha must be provided together')
   }
 
-  let headTree = EMPTY_TREE
-  try {
-    headTree = await gitStdout(options.workspace, [
-      'rev-parse',
-      '--verify',
-      'HEAD^{tree}',
-    ])
-  } catch {
-    // Repositories before their first commit diff the index against the empty tree.
+  const objectFormat = await gitStdout(options.workspace, [
+    'rev-parse',
+    '--show-object-format',
+  ])
+  const emptyTree = EMPTY_TREES[objectFormat] ?? EMPTY_TREES.sha1
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let before = emptyTree
+    try {
+      before = await gitStdout(options.workspace, [
+        'rev-parse',
+        '--verify',
+        'HEAD^{tree}',
+      ])
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (
+        !/ambiguous argument|Needed a single revision|unknown revision/i.test(message)
+      ) {
+        throw error
+      }
+    }
+    const indexTree = await gitStdout(options.workspace, ['write-tree'])
+    let after = emptyTree
+    try {
+      after = await gitStdout(options.workspace, ['rev-parse', '--verify', 'HEAD^{tree}'])
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (
+        !/ambiguous argument|Needed a single revision|unknown revision/i.test(message)
+      ) {
+        throw error
+      }
+    }
+    if (before === after) {
+      return {
+        diffBase: before,
+        diffHead: indexTree,
+        scanTree: indexTree,
+        useThreeDotDiff: false,
+      }
+    }
   }
-  const indexTree = await gitStdout(options.workspace, ['write-tree'])
-  return {
-    diffBase: headTree,
-    diffHead: indexTree,
-    scanTree: indexTree,
-    useThreeDotDiff: false,
-  }
+  throw new Error('HEAD changed repeatedly while capturing the staged review')
 }
 
 const diffFromCapture = async (
@@ -183,6 +214,8 @@ const diffFromCapture = async (
     '-C',
     workspace,
     'diff',
+    '--no-color',
+    '--no-textconv',
     '--diff-filter=AMRT',
     `-U${CONTEXT_DIFF_LINES}`,
     '--src-prefix=a/',
@@ -392,13 +425,51 @@ const unquoteGitPath = (path: string): string => {
 const stripGitPrefix = (path: string): string =>
   unquoteGitPath(path).replace(/^[ab]\//, '')
 
+const splitGitHeaderPaths = (text: string): string[] => {
+  const tokens: string[] = []
+  let token = ''
+  let quote: string | null = null
+  let escaped = false
+
+  for (const char of text) {
+    if (escaped) {
+      token += `\\${char}`
+      escaped = false
+      continue
+    }
+    if (char === '\\') {
+      escaped = true
+      continue
+    }
+    if (quote) {
+      token += char
+      if (char === quote) quote = null
+      continue
+    }
+    if (char === '"') {
+      quote = char
+      token += char
+      continue
+    }
+    if (/\s/.test(char)) {
+      if (token) {
+        tokens.push(token)
+        token = ''
+      }
+      continue
+    }
+    token += char
+  }
+  if (escaped) token += '\\'
+  if (token) tokens.push(token)
+  return tokens
+}
+
 const parseDiffGitHeader = (line: string): string | null => {
   const prefix = 'diff --git '
   if (!line.startsWith(prefix)) return null
-  const rest = line.slice(prefix.length)
-  const separator = rest.lastIndexOf(' b/')
-  if (separator === -1) return ''
-  return stripGitPrefix(rest.slice(separator + 1))
+  const paths = splitGitHeaderPaths(line.slice(prefix.length))
+  return paths.length >= 2 ? stripGitPrefix(paths[1]) : ''
 }
 
 /** Split a combined git diff into per-file sections and reference candidates. */
@@ -531,6 +602,10 @@ const collectExportedNames = (root: AstNode): Set<string> => {
 
   const visit = (node: AstNode): void => {
     if (node.kind() === 'export_specifier') {
+      const exportStatement = node
+        .ancestors()
+        .find((ancestor) => ancestor.kind() === 'export_statement')
+      if (exportStatement?.text().includes(' from ')) return
       const localName = node
         .children()
         .find((child) => ['identifier', 'type_identifier'].includes(child.kind()))
@@ -712,7 +787,10 @@ const classLikeSignature = (node: AstNode, keyword: string): string | null => {
   const heritage = node
     .children()
     .filter((child) => ['class_heritage', 'extends_type_clause'].includes(child.kind()))
-    .map((child) => child.text())
+    .map((child) => {
+      const text = child.text()
+      return text.includes('=>') || text.includes('{') ? 'extends …' : text
+    })
     .join(' ')
   return collapse(`${keyword} ${name}${heritage ? ` ${heritage}` : ''}`)
 }
@@ -958,6 +1036,7 @@ const listGitTreeEntries = async (
     '-C',
     workspace,
     'ls-tree',
+    '--full-tree',
     '-r',
     '-z',
     tree,
@@ -976,14 +1055,54 @@ const listGitTreeEntries = async (
   return entries
 }
 
+const SOURCE_SNAPSHOT_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+])
+
+const selectSnapshotEntries = (
+  entries: GitTreeEntry[],
+  maxFiles: number
+): GitTreeEntry[] => {
+  const selected = new Set<GitTreeEntry>()
+  let sourceCount = 0
+  let schemaCount = 0
+
+  for (const entry of entries) {
+    const extension = extname(entry.path).toLowerCase()
+    const isSource = SOURCE_SNAPSHOT_EXTENSIONS.has(extension)
+    const isSchema = isSource || extension === '.prisma' || extension === '.sql'
+    if (isSource && sourceCount < maxFiles) {
+      sourceCount++
+      selected.add(entry)
+    }
+    if (isSchema && schemaCount < maxFiles) {
+      schemaCount++
+      selected.add(entry)
+    }
+  }
+
+  return entries.filter((entry) => selected.has(entry))
+}
+
 /** Materialize exact Git blobs from a tree without checkout filters or archive attributes. */
 export const materializeReviewSnapshot = async (
   workspace: string,
-  tree: string
+  tree: string,
+  maxFiles = DEFAULT_MAX_FILES_TO_SCAN
 ): Promise<string> => {
   const snapshotDirectory = await mkdtemp(join(tmpdir(), 'code-monster-context-'))
   try {
-    const entries = await listGitTreeEntries(workspace, tree)
+    const entries = selectSnapshotEntries(
+      await listGitTreeEntries(workspace, tree),
+      maxFiles
+    )
     let nextIndex = 0
     const workers = Array.from({ length: Math.min(8, entries.length) }, async () => {
       while (nextIndex < entries.length) {
@@ -996,23 +1115,29 @@ export const materializeReviewSnapshot = async (
         ) {
           continue
         }
+        let blob: Buffer
         try {
-          const blob = await execFileBuffer('git', [
+          blob = await execFileBuffer('git', [
             '-C',
             workspace,
             'cat-file',
             'blob',
             entry.oid,
           ])
-          if (blob.length > 1024 * 1024) continue
-          await mkdir(dirname(target), { recursive: true })
-          await writeFile(target, blob)
         } catch {
-          // Oversized or unreadable blobs are treated like the existing scanner's skipped files.
+          // Missing objects are treated like the existing scanner's unreadable files.
+          continue
         }
+        if (blob.length > 1024 * 1024) continue
+        await mkdir(dirname(target), { recursive: true })
+        await writeFile(target, blob)
       }
     })
-    await Promise.all(workers)
+    const results = await Promise.allSettled(workers)
+    const failure = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected'
+    )
+    if (failure) throw failure.reason
     return snapshotDirectory
   } catch (error) {
     await rm(snapshotDirectory, { recursive: true, force: true }).catch(() => {})
@@ -1389,7 +1514,11 @@ export const packContext = async (
   const diff = truncateText(rawDiff, maxDiffChars)
   const changedFiles = parseDiffFileContexts(rawDiff)
 
-  const snapshotDirectory = await materializeReviewSnapshot(workspace, capture.scanTree)
+  const snapshotDirectory = await materializeReviewSnapshot(
+    workspace,
+    capture.scanTree,
+    options.maxFilesToScan ?? DEFAULT_MAX_FILES_TO_SCAN
+  )
   let signatureResult: Awaited<ReturnType<typeof findCrossFileSignatures>>
   let schemaResult: Awaited<ReturnType<typeof collectSchemaContext>>
   try {
