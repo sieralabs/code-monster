@@ -684,10 +684,21 @@ const traditionalPatchPath = (line: string): string | undefined => {
   return value.split(/\s+/)[0]
 }
 
+const hunkLineCounts = (line: string): { oldLines: number; newLines: number } | null => {
+  const match = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/)
+  if (!match) return null
+  return {
+    oldLines: Number(match[2] ?? '1'),
+    newLines: Number(match[4] ?? '1'),
+  }
+}
+
 export const filesChangedByPatch = (patch: string): string[] => {
   const files: string[] = []
   const lines = patch.split('\n')
   let inHunk = false
+  let remainingOld = 0
+  let remainingNew = 0
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index]
@@ -697,21 +708,36 @@ export const filesChangedByPatch = (patch: string): string[] => {
       files.push(...tokens.slice(0, 2).filter((token): token is string => Boolean(token)))
       continue
     }
-    if (line.startsWith('@@')) {
+    const hunk = hunkLineCounts(line)
+    if (hunk) {
       inHunk = true
+      remainingOld = hunk.oldLines
+      remainingNew = hunk.newLines
+      if (remainingOld === 0 && remainingNew === 0) inHunk = false
+      continue
+    }
+    if (inHunk) {
+      if (line.startsWith(' ')) {
+        remainingOld--
+        remainingNew--
+      } else if (line.startsWith('-')) {
+        remainingOld--
+      } else if (line.startsWith('+')) {
+        remainingNew--
+      }
+      if (remainingOld <= 0 && remainingNew <= 0 && !line.startsWith('\\')) inHunk = false
       continue
     }
     if (line.startsWith('--- ') && lines[index + 1]?.startsWith('+++ ')) {
       const oldPath = traditionalPatchPath(line)
       const newPath = traditionalPatchPath(lines[index + 1])
       if (oldPath && newPath && oldPath === newPath) {
-        inHunk = false
         files.push(newPath)
         index++
         continue
       }
     }
-    if (!inHunk && (line.startsWith('--- ') || line.startsWith('+++ '))) {
+    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
       const destination = traditionalPatchPath(line)
       if (destination) files.push(destination)
     }

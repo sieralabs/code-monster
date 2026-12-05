@@ -1526,6 +1526,25 @@ export const buildContextPrompt = (context: Omit<PackedContext, 'prompt'>): stri
   return sections.join('\n\n')
 }
 
+const truncateFileDiff = (diff: string, maxChars: number): string => {
+  if (diff.length <= maxChars) return diff
+  const essential = diff
+    .split('\n')
+    .filter(
+      (line) =>
+        line.startsWith('diff --git ') ||
+        line.startsWith('index ') ||
+        line.startsWith('--- ') ||
+        line.startsWith('+++ ') ||
+        line.startsWith('@@') ||
+        line.startsWith('+') ||
+        line.startsWith('-') ||
+        line.startsWith('\\ No newline')
+    )
+    .join('\n')
+  return truncateText(essential, maxChars)
+}
+
 const truncateDiffByFile = (
   rawDiff: string,
   changedFiles: readonly DiffFileContext[],
@@ -1544,7 +1563,7 @@ const truncateDiffByFile = (
   for (const [index, file] of orderedFiles.entries()) {
     const slots = orderedFiles.length - index
     const allocation = Math.max(1, Math.floor(remaining / slots))
-    const part = truncateText(file.diff, allocation)
+    const part = truncateFileDiff(file.diff, allocation)
     parts.push(part)
     remaining -= part.length
     if (remaining <= 0) break
