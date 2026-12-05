@@ -1,5 +1,6 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export const AI_LESSONS_FILE = '.ai-lessons.md'
 
@@ -23,6 +24,7 @@ export interface AppendLessonResult {
 }
 
 const MEMORY_HEADER = '# AI Lessons\n'
+const appendQueues = new Map<string, Promise<void>>()
 
 const isNotFoundError = (error: unknown): boolean =>
   typeof error === 'object' &&
@@ -31,7 +33,7 @@ const isNotFoundError = (error: unknown): boolean =>
   error.code === 'ENOENT'
 
 export const memoryFilePath = (workspace: string, fileName = AI_LESSONS_FILE): string =>
-  isAbsolute(fileName) ? fileName : join(workspace, fileName)
+  resolve(isAbsolute(fileName) ? fileName : join(workspace, fileName))
 
 const normalizeLessonText = (text: string): string =>
   text.trim().replace(/\s+/g, ' ').toLowerCase()
@@ -70,6 +72,7 @@ export const parseLessons = (markdown: string): LessonEntry[] => {
       rest = tagMatch[2].trim()
     }
 
+    if (/^\\+(?=\[)/.test(rest)) rest = rest.slice(1)
     if (!rest) continue
     lessons.push({ text: rest, date, tags, line: index + 1 })
   }
@@ -95,20 +98,40 @@ export const readLessons = async (
 
 export const formatLesson = (lesson: LessonInput, now = new Date()): string => {
   const text = lesson.text.trim().replace(/\s+/g, ' ')
+  const encodedText = /^\\*\[/.test(text) ? `\\${text}` : text
   const date = lesson.date ?? now.toISOString().slice(0, 10)
   const tags = (lesson.tags ?? []).map((tag) => tag.trim()).filter(Boolean)
   const tagPrefix = tags.length > 0 ? `[${tags.join(', ')}] ` : ''
-  return `- ${date}: ${tagPrefix}${text}`
+  return `- ${date}: ${tagPrefix}${encodedText}`
 }
 
-/**
- * Appends a lesson to `.ai-lessons.md`, creating the file when needed. Exact
- * duplicate lessons (ignoring whitespace and case) are not appended twice.
- */
-export const appendLesson = async (
+const writeFileAtomic = async (filePath: string, contents: string): Promise<void> => {
+  await mkdir(dirname(filePath), { recursive: true })
+  const temporaryPath = join(
+    dirname(filePath),
+    `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`
+  )
+
+  try {
+    let mode = 0o600
+    try {
+      mode = (await stat(filePath)).mode & 0o777
+    } catch (error) {
+      if (!isNotFoundError(error)) throw error
+    }
+    await writeFile(temporaryPath, contents, { encoding: 'utf8', mode: 0o600 })
+    await chmod(temporaryPath, mode)
+    await rename(temporaryPath, filePath)
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+const appendLessonNow = async (
   workspace: string,
   lesson: string | LessonInput,
-  fileName = AI_LESSONS_FILE
+  fileName: string
 ): Promise<AppendLessonResult> => {
   const input = typeof lesson === 'string' ? { text: lesson } : lesson
   const text = input.text.trim().replace(/\s+/g, ' ')
@@ -149,10 +172,37 @@ export const appendLesson = async (
   }
 
   next += `${formatLesson({ ...input, text }, now)}\n`
-  await mkdir(dirname(filePath), { recursive: true })
-  await writeFile(filePath, next, 'utf8')
+  await writeFileAtomic(filePath, next)
 
   return { appended: true, filePath, lesson: appendedLesson }
+}
+
+const enqueueAppend = <T>(filePath: string, operation: () => Promise<T>): Promise<T> => {
+  const previous = appendQueues.get(filePath) ?? Promise.resolve()
+  const result = previous.catch(() => {}).then(operation)
+  const tail = result.then(
+    () => undefined,
+    () => undefined
+  )
+  appendQueues.set(filePath, tail)
+  void tail.then(() => {
+    if (appendQueues.get(filePath) === tail) appendQueues.delete(filePath)
+  })
+  return result
+}
+
+/**
+ * Appends a lesson to `.ai-lessons.md`, creating the file when needed. Exact
+ * duplicate lessons (ignoring whitespace and case) are not appended twice. Writes
+ * are atomic and serialized per file within this process.
+ */
+export const appendLesson = async (
+  workspace: string,
+  lesson: string | LessonInput,
+  fileName = AI_LESSONS_FILE
+): Promise<AppendLessonResult> => {
+  const filePath = memoryFilePath(workspace, fileName)
+  return enqueueAppend(filePath, () => appendLessonNow(workspace, lesson, fileName))
 }
 
 export const appendLessons = async (

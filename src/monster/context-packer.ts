@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
-import { readdir, readFile, stat } from 'node:fs/promises'
-import { extname, join, relative, resolve, sep } from 'node:path'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { Lang, parse } from '@ast-grep/napi'
 import { AI_LESSONS_FILE, readLessons, type LessonEntry } from './memory'
@@ -10,7 +11,7 @@ const execFileAsync = promisify(execFile)
 interface AstNode {
   kind(): string
   text(): string
-  range(): { start: { line: number } }
+  range(): { start: { line: number; index: number } }
   children(): AstNode[]
   parent(): AstNode | null
   ancestors(): AstNode[]
@@ -97,15 +98,104 @@ export const buildContextDiffArgs = (
     'diff',
     '--diff-filter=AMRT',
     `-U${CONTEXT_DIFF_LINES}`,
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
   ]
   if (options.baseSha && options.headSha) {
     const base = assertSafeRef(options.baseSha, 'baseSha')
     const head = assertSafeRef(options.headSha, 'headSha')
     args.push(`${base}...${head}`)
+  } else if (options.baseSha || options.headSha) {
+    throw new Error('baseSha and headSha must be provided together')
   } else {
     args.push('--cached')
   }
   return args
+}
+
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+
+export interface ReviewCapture {
+  diffBase: string
+  diffHead: string
+  scanTree: string
+  useThreeDotDiff: boolean
+}
+
+const gitStdout = async (workspace: string, args: string[]): Promise<string> => {
+  const { stdout } = await execFileAsync('git', ['-C', workspace, ...args])
+  return stdout.trim()
+}
+
+const resolveCommit = async (workspace: string, ref: string): Promise<string> =>
+  gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{commit}`])
+
+/** Capture immutable tree/commit IDs once so the diff and scans describe the same review. */
+export const captureReviewState = async (
+  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+): Promise<ReviewCapture> => {
+  if (options.baseSha && options.headSha) {
+    const baseInput = assertSafeRef(options.baseSha, 'baseSha')
+    const headInput = assertSafeRef(options.headSha, 'headSha')
+    const [base, head] = await Promise.all([
+      resolveCommit(options.workspace, baseInput),
+      resolveCommit(options.workspace, headInput),
+    ])
+    return {
+      diffBase: base,
+      diffHead: head,
+      scanTree: await gitStdout(options.workspace, [
+        'rev-parse',
+        '--verify',
+        `${head}^{tree}`,
+      ]),
+      useThreeDotDiff: true,
+    }
+  }
+  if (options.baseSha || options.headSha) {
+    throw new Error('baseSha and headSha must be provided together')
+  }
+
+  let headTree = EMPTY_TREE
+  try {
+    headTree = await gitStdout(options.workspace, [
+      'rev-parse',
+      '--verify',
+      'HEAD^{tree}',
+    ])
+  } catch {
+    // Repositories before their first commit diff the index against the empty tree.
+  }
+  const indexTree = await gitStdout(options.workspace, ['write-tree'])
+  return {
+    diffBase: headTree,
+    diffHead: indexTree,
+    scanTree: indexTree,
+    useThreeDotDiff: false,
+  }
+}
+
+const diffFromCapture = async (
+  workspace: string,
+  capture: ReviewCapture
+): Promise<string> => {
+  const args = [
+    '-C',
+    workspace,
+    'diff',
+    '--diff-filter=AMRT',
+    `-U${CONTEXT_DIFF_LINES}`,
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    capture.useThreeDotDiff
+      ? `${capture.diffBase}...${capture.diffHead}`
+      : capture.diffBase,
+  ]
+  if (!capture.useThreeDotDiff) args.push(capture.diffHead)
+  const { stdout } = await execFileAsync('git', args, {
+    maxBuffer: 1024 * 1024 * 30,
+  })
+  return stdout
 }
 
 export const getWideDiff = async (
@@ -226,22 +316,77 @@ export const extractCandidateIdentifiers = (
   return result
 }
 
-const changedTextFromDiff = (diff: string): string =>
-  diff
-    .split('\n')
-    .filter(
-      (line) => /^[+-]/.test(line) && !line.startsWith('+++') && !line.startsWith('---')
-    )
-    .map((line) => line.slice(1))
-    .join('\n')
+const changedTextFromDiff = (diff: string): string => {
+  const changedLines: string[] = []
+  let inHunk = false
+
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('@@')) {
+      inHunk = true
+      continue
+    }
+    if (!inHunk || !/^[+-]/.test(line)) continue
+    changedLines.push(line.slice(1))
+  }
+
+  return changedLines.join('\n')
+}
 
 const unquoteGitPath = (path: string): string => {
-  if (!path.startsWith('"')) return path
-  try {
-    return JSON.parse(path) as string
-  } catch {
-    return path.slice(1, -1)
+  const withoutLabelTab = path.endsWith('\t') ? path.slice(0, -1) : path
+  if (!withoutLabelTab.startsWith('"')) return withoutLabelTab
+
+  const inner = withoutLabelTab.slice(1, -1)
+  const parts: Buffer[] = []
+  let literal = ''
+  const flushLiteral = (): void => {
+    if (literal) parts.push(Buffer.from(literal, 'utf8'))
+    literal = ''
   }
+
+  for (let index = 0; index < inner.length; index++) {
+    const char = inner[index]
+    if (char !== '\\') {
+      literal += char
+      continue
+    }
+
+    const next = inner[index + 1]
+    if (next === undefined) {
+      literal += char
+      continue
+    }
+
+    if (/[0-7]/.test(next)) {
+      flushLiteral()
+      let octal = next
+      let end = index + 2
+      while (end < inner.length && octal.length < 3 && /[0-7]/.test(inner[end])) {
+        octal += inner[end]
+        end++
+      }
+      parts.push(Buffer.from([Number.parseInt(octal, 8)]))
+      index = end - 1
+      continue
+    }
+
+    const escapes: Record<string, string> = {
+      a: '\x07',
+      b: '\b',
+      t: '\t',
+      n: '\n',
+      v: '\v',
+      f: '\f',
+      r: '\r',
+      '"': '"',
+      '\\': '\\',
+    }
+    literal += escapes[next] ?? next
+    index++
+  }
+
+  flushLiteral()
+  return Buffer.concat(parts).toString('utf8')
 }
 
 const stripGitPrefix = (path: string): string =>
@@ -263,18 +408,22 @@ export const parseDiffFileContexts = (
 ): DiffFileContext[] => {
   const files: DiffFileContext[] = []
   let current: DiffFileContext | null = null
+  let inHunk = false
 
   for (const line of rawDiff.split('\n')) {
     const filePath = parseDiffGitHeader(line)
     if (filePath !== null) {
       current = { filePath, diff: line, identifiers: [] }
       files.push(current)
+      inHunk = false
       continue
     }
     if (!current) continue
     current.diff += `\n${line}`
 
-    if (line.startsWith('+++ ')) {
+    if (line.startsWith('@@')) {
+      inHunk = true
+    } else if (!inHunk && line.startsWith('+++ ')) {
       const newPath = line.slice(4)
       if (newPath !== '/dev/null') current.filePath = stripGitPrefix(newPath)
     }
@@ -474,13 +623,59 @@ const leadingModifiers = (node: AstNode): string[] => {
   return modifiers
 }
 
+const textBeforeChild = (parent: AstNode, child: AstNode): string =>
+  parent.text().slice(0, child.range().start.index - parent.range().start.index)
+
+const SIMPLE_DEFAULT_KINDS = new Set([
+  'false',
+  'identifier',
+  'null',
+  'number',
+  'regex',
+  'string',
+  'template_string',
+  'true',
+  'unary_expression',
+  'undefined',
+])
+
+const formatParameter = (parameter: AstNode): string => {
+  const children = parameter.children()
+  const equalsIndex = children.findIndex((child) => child.kind() === '=')
+  if (equalsIndex === -1) return collapse(parameter.text())
+
+  const equals = children[equalsIndex]
+  const prefix = collapse(textBeforeChild(parameter, equals))
+  const defaultNodes = children.slice(equalsIndex + 1)
+  const [defaultNode] = defaultNodes
+  const defaultText =
+    defaultNodes.length === 1 && SIMPLE_DEFAULT_KINDS.has(defaultNode.kind())
+      ? collapse(defaultNode.text())
+      : '…'
+  return `${prefix} = ${defaultText}`
+}
+
+const formatParameters = (node: AstNode): string => {
+  const parametersNode = node.field('parameters')
+  if (!parametersNode) {
+    const singleParameter = node.field('parameter')
+    return singleParameter ? collapse(singleParameter.text()) : '()'
+  }
+
+  const parameters = parametersNode
+    .children()
+    .filter((child) => ![',', '(', ')', 'comment'].includes(child.kind()))
+  if (parameters.length === 0) return '()'
+  return `(${parameters.map(formatParameter).join(', ')})`
+}
+
 const callableSignature = (node: AstNode, prefix: string): string | null => {
   const name = fieldText(node, 'name')
   if (!name) return null
   const modifiers = leadingModifiers(node).join(' ')
   const keyword = [modifiers, prefix.trim()].filter(Boolean).join(' ')
   const typeParameters = fieldText(node, 'type_parameters')
-  const parameters = fieldText(node, 'parameters') || '()'
+  const parameters = formatParameters(node)
   const returnType = fieldText(node, 'return_type')
   return collapse(
     `${keyword}${keyword ? ' ' : ''}${name}${typeParameters}${parameters}${returnType}`
@@ -501,7 +696,7 @@ const variableCallableSignature = (node: AstNode): string | null => {
   const declaration = node.parent()
   const declarationKind = declaration?.children()[0]?.kind() ?? 'const'
   const typeAnnotation = fieldText(node, 'type')
-  const parameters = fieldText(value, 'parameters') || '()'
+  const parameters = formatParameters(value)
   const returnType = fieldText(value, 'return_type')
   const asyncPrefix = value.text().trimStart().startsWith('async') ? 'async ' : ''
   const callable =
@@ -523,7 +718,8 @@ const classLikeSignature = (node: AstNode, keyword: string): string | null => {
 }
 
 const signatureForNode = (
-  node: AstNode
+  node: AstNode,
+  exportedNames: Set<string>
 ): Omit<CrossFileSignature, 'filePath' | 'line' | 'exported'> | null => {
   const nodeKind = node.kind()
 
@@ -538,6 +734,20 @@ const signatureForNode = (
   if (nodeKind === 'method_definition' || nodeKind === 'method_signature') {
     const modifiers = leadingModifiers(node)
     if (modifiers.includes('private') || modifiers.includes('protected')) return null
+
+    const declaringType = node
+      .ancestors()
+      .find((ancestor) =>
+        ['class_declaration', 'interface_declaration'].includes(ancestor.kind())
+      )
+    if (
+      !declaringType ||
+      !isModuleLevel(declaringType) ||
+      !isExportedSymbol(declaringType, fieldText(declaringType, 'name'), exportedNames)
+    ) {
+      return null
+    }
+
     const signature = callableSignature(node, '')
     return signature ? { name: fieldText(node, 'name'), kind: 'method', signature } : null
   }
@@ -609,7 +819,7 @@ export const extractSignaturesFromSource = (
   const signatures: CrossFileSignature[] = []
   const visit = (node: AstNode): void => {
     if (SIGNATURE_NODE_KINDS.has(node.kind())) {
-      const extracted = signatureForNode(node)
+      const extracted = signatureForNode(node, exportedNames)
       if (extracted) {
         signatures.push({
           ...extracted,
@@ -704,6 +914,112 @@ export const findCrossFileSignatures = async (
   return { signatures: results, fileScanTruncated, signaturesTruncated }
 }
 
+interface GitTreeEntry {
+  oid: string
+  mode: string
+  path: string
+}
+
+const execFileBuffer = async (command: string, args: string[]): Promise<Buffer> =>
+  new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      command,
+      args,
+      { encoding: 'buffer', maxBuffer: 1024 * 1024 * 30 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = Buffer.isBuffer(stderr) ? stderr.toString('utf8').trim() : stderr
+          rejectPromise(new Error(detail || error.message))
+          return
+        }
+        resolvePromise(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout))
+      }
+    )
+  })
+
+const SNAPSHOT_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.prisma',
+  '.sql',
+])
+
+const listGitTreeEntries = async (
+  workspace: string,
+  tree: string
+): Promise<GitTreeEntry[]> => {
+  const output = await execFileBuffer('git', [
+    '-C',
+    workspace,
+    'ls-tree',
+    '-r',
+    '-z',
+    tree,
+  ])
+  const entries: GitTreeEntry[] = []
+  for (const record of output.toString('utf8').split('\0')) {
+    if (!record) continue
+    const tab = record.indexOf('\t')
+    if (tab === -1) continue
+    const [mode, type, oid] = record.slice(0, tab).split(' ')
+    if (type !== 'blob' || !mode.startsWith('100')) continue
+    const path = record.slice(tab + 1)
+    if (!SNAPSHOT_EXTENSIONS.has(extname(path).toLowerCase())) continue
+    entries.push({ oid, mode, path })
+  }
+  return entries
+}
+
+/** Materialize exact Git blobs from a tree without checkout filters or archive attributes. */
+export const materializeReviewSnapshot = async (
+  workspace: string,
+  tree: string
+): Promise<string> => {
+  const snapshotDirectory = await mkdtemp(join(tmpdir(), 'code-monster-context-'))
+  try {
+    const entries = await listGitTreeEntries(workspace, tree)
+    let nextIndex = 0
+    const workers = Array.from({ length: Math.min(8, entries.length) }, async () => {
+      while (nextIndex < entries.length) {
+        const entry = entries[nextIndex]
+        nextIndex++
+        const target = resolve(snapshotDirectory, entry.path)
+        if (
+          target !== snapshotDirectory &&
+          !target.startsWith(`${snapshotDirectory}${sep}`)
+        ) {
+          continue
+        }
+        try {
+          const blob = await execFileBuffer('git', [
+            '-C',
+            workspace,
+            'cat-file',
+            'blob',
+            entry.oid,
+          ])
+          if (blob.length > 1024 * 1024) continue
+          await mkdir(dirname(target), { recursive: true })
+          await writeFile(target, blob)
+        } catch {
+          // Oversized or unreadable blobs are treated like the existing scanner's skipped files.
+        }
+      }
+    })
+    await Promise.all(workers)
+    return snapshotDirectory
+  } catch (error) {
+    await rm(snapshotDirectory, { recursive: true, force: true }).catch(() => {})
+    throw error
+  }
+}
+
 const normalizeSymbol = (name: string): string =>
   name
     .toLowerCase()
@@ -771,12 +1087,26 @@ const findMatchingDelimiter = (
   return -1
 }
 
-const lineNumberAt = (text: string, index: number): number => {
-  let line = 1
-  for (let position = 0; position < index; position++) {
-    if (text[position] === '\n') line++
+const createLineIndex = (text: string): number[] => {
+  const lineStarts = [0]
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] === '\n') lineStarts.push(index + 1)
   }
-  return line
+  return lineStarts
+}
+
+const lineNumberAt = (lineStarts: number[], index: number): number => {
+  let low = 0
+  let high = lineStarts.length - 1
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2)
+    if (lineStarts[middle] <= index) {
+      low = middle + 1
+    } else {
+      high = middle - 1
+    }
+  }
+  return high + 1
 }
 
 const makeSchemaBlock = (
@@ -787,12 +1117,13 @@ const makeSchemaBlock = (
   start: number,
   end: number,
   maxSchemaChars: number,
-  candidates: Set<string>
+  candidates: Set<string>,
+  lineStarts: number[]
 ): SchemaContextBlock => ({
   kind,
   filePath,
   name,
-  line: lineNumberAt(text, start),
+  line: lineNumberAt(lineStarts, start),
   excerpt: truncateText(text.slice(start, end + 1).trim(), maxSchemaChars),
   matched: candidates.has(normalizeSymbol(name)),
 })
@@ -804,6 +1135,7 @@ const extractPrismaBlocks = (
   candidates: Set<string>
 ): SchemaContextBlock[] => {
   const blocks: SchemaContextBlock[] = []
+  const lineStarts = createLineIndex(text)
   const pattern = /\b(model|enum|type|view)\s+([A-Za-z_]\w*)\s*\{/g
   for (const match of text.matchAll(pattern)) {
     const openIndex = text.indexOf('{', match.index)
@@ -818,7 +1150,8 @@ const extractPrismaBlocks = (
         match.index,
         closeIndex,
         maxSchemaChars,
-        candidates
+        candidates,
+        lineStarts
       )
     )
   }
@@ -834,6 +1167,7 @@ const extractDrizzleBlocks = (
   if (!/\b(pgTable|mysqlTable|sqliteTable)\s*\(/.test(text)) return []
 
   const blocks: SchemaContextBlock[] = []
+  const lineStarts = createLineIndex(text)
   const pattern =
     /\bexport\s+const\s+([A-Za-z_$][\w$]*)\s*=\s*(pgTable|mysqlTable|sqliteTable)\s*\(/g
   for (const match of text.matchAll(pattern)) {
@@ -850,7 +1184,8 @@ const extractDrizzleBlocks = (
       match.index,
       closeIndex,
       maxSchemaChars,
-      candidates
+      candidates,
+      lineStarts
     )
     block.matched =
       block.matched || (tableName ? candidates.has(normalizeSymbol(tableName)) : false)
@@ -866,13 +1201,22 @@ const extractSqlBlocks = (
   candidates: Set<string>
 ): SchemaContextBlock[] => {
   const blocks: SchemaContextBlock[] = []
-  const pattern =
-    /\bCREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["'`]?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)["'`]?\s*\(/gi
+  const lineStarts = createLineIndex(text)
+  const identifierComponent = '(?:"[^"\\n]+"|`[^`\\n]+`|\\[[^\\]\\n]+\\]|[A-Za-z_]\\w*)'
+  const pattern = new RegExp(
+    `\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${identifierComponent}(?:\\s*\\.\\s*(${identifierComponent}))?)\\s*\\(`,
+    'gi'
+  )
   for (const match of text.matchAll(pattern)) {
-    const openIndex = text.indexOf('(', match.index)
+    const openIndex = match.index + match[0].length - 1
     const closeIndex = findMatchingDelimiter(text, openIndex, '(', ')')
     if (closeIndex === -1) continue
-    const name = match[1].split('.').pop() ?? match[1]
+    const rawName = (match[2] ?? match[1]).trim()
+    const pairs = new Set(['``', '""', "''", '[]'])
+    const name =
+      rawName.length >= 2 && pairs.has(`${rawName[0]}${rawName[rawName.length - 1]}`)
+        ? rawName.slice(1, -1)
+        : rawName
     blocks.push(
       makeSchemaBlock(
         'sql',
@@ -882,7 +1226,8 @@ const extractSqlBlocks = (
         match.index,
         closeIndex,
         maxSchemaChars,
-        candidates
+        candidates,
+        lineStarts
       )
     )
   }
@@ -943,9 +1288,10 @@ export const collectSchemaContext = async (
       continue
     }
 
-    if (filePath.endsWith('.prisma')) {
+    const extension = extname(filePath).toLowerCase()
+    if (extension === '.prisma') {
       blocks.push(...extractPrismaBlocks(text, filePath, maxSchemaChars, candidates))
-    } else if (filePath.endsWith('.sql')) {
+    } else if (extension === '.sql') {
       blocks.push(...extractSqlBlocks(text, filePath, maxSchemaChars, candidates))
     } else {
       blocks.push(...extractDrizzleBlocks(text, filePath, maxSchemaChars, candidates))
@@ -960,8 +1306,11 @@ export const collectSchemaContext = async (
   })
   const relevant = sorted.filter((block) => block.matched)
   const selected = relevant.length > 0 ? relevant : sorted
-  const schemasTruncated = selected.length > maxBlocks
-  return { schemas: selected.slice(0, maxBlocks), fileScanTruncated, schemasTruncated }
+  const returnedSchemas = selected.slice(0, maxBlocks)
+  const schemasTruncated =
+    selected.length > maxBlocks ||
+    returnedSchemas.some((schema) => schema.excerpt.endsWith('\n[truncated]'))
+  return { schemas: returnedSchemas, fileScanTruncated, schemasTruncated }
 }
 
 const formatLessons = (lessons: LessonEntry[]): string => {
@@ -973,6 +1322,20 @@ const formatLessons = (lessons: LessonEntry[]): string => {
       return `- ${date}${lesson.text}${tags}`
     })
     .join('\n')
+}
+
+const markdownFence = (content: string): string => {
+  let longestRun = 0
+  let currentRun = 0
+  for (const char of content) {
+    if (char === '`') {
+      currentRun++
+      longestRun = Math.max(longestRun, currentRun)
+    } else {
+      currentRun = 0
+    }
+  }
+  return '`'.repeat(Math.max(3, longestRun + 1))
 }
 
 /** Render the packed context as a deterministic markdown prompt section. */
@@ -995,16 +1358,19 @@ export const buildContextPrompt = (context: Omit<PackedContext, 'prompt'>): stri
 
   if (context.schemas.length > 0) {
     const schemas = context.schemas
-      .map(
-        (schema) =>
-          `### ${schema.kind}: ${schema.name} — ${schema.filePath}:${schema.line}\n\n\`\`\`${schema.kind === 'sql' ? 'sql' : schema.kind === 'prisma' ? 'prisma' : 'ts'}\n${schema.excerpt}\n\`\`\``
-      )
+      .map((schema) => {
+        const language =
+          schema.kind === 'sql' ? 'sql' : schema.kind === 'prisma' ? 'prisma' : 'ts'
+        const fence = markdownFence(schema.excerpt)
+        return `### ${schema.kind}: ${schema.name} — ${schema.filePath}:${schema.line}\n\n${fence}${language}\n${schema.excerpt}\n${fence}`
+      })
       .join('\n\n')
     sections.push(`## Schema context\n\n${schemas}`)
   }
 
+  const diffFence = markdownFence(context.diff)
   sections.push(
-    `## Diff with ${CONTEXT_DIFF_LINES} lines of context\n\n\`\`\`diff\n${context.diff}\n\`\`\``
+    `## Diff with ${CONTEXT_DIFF_LINES} lines of context\n\n${diffFence}diff\n${context.diff}\n${diffFence}`
   )
   return sections.join('\n\n')
 }
@@ -1017,16 +1383,24 @@ export const packContext = async (
   options: ContextPackOptions
 ): Promise<PackedContext> => {
   const workspace = resolve(options.workspace)
-  const rawDiff = await getWideDiff(options)
+  const capture = await captureReviewState({ ...options, workspace })
+  const rawDiff = await diffFromCapture(workspace, capture)
   const maxDiffChars = options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS
   const diff = truncateText(rawDiff, maxDiffChars)
   const changedFiles = parseDiffFileContexts(rawDiff)
 
-  const [signatureResult, schemaResult, lessons] = await Promise.all([
-    findCrossFileSignatures(workspace, changedFiles, options),
-    collectSchemaContext(workspace, changedFiles, options),
-    readLessons(workspace, options.memoryFile ?? AI_LESSONS_FILE),
-  ])
+  const snapshotDirectory = await materializeReviewSnapshot(workspace, capture.scanTree)
+  let signatureResult: Awaited<ReturnType<typeof findCrossFileSignatures>>
+  let schemaResult: Awaited<ReturnType<typeof collectSchemaContext>>
+  try {
+    ;[signatureResult, schemaResult] = await Promise.all([
+      findCrossFileSignatures(snapshotDirectory, changedFiles, options),
+      collectSchemaContext(snapshotDirectory, changedFiles, options),
+    ])
+  } finally {
+    await rm(snapshotDirectory, { recursive: true, force: true }).catch(() => {})
+  }
+  const lessons = await readLessons(workspace, options.memoryFile ?? AI_LESSONS_FILE)
 
   const packed = {
     diff,

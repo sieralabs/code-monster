@@ -101,4 +101,26 @@ describe('monster memory', () => {
     expect(markdown).toContain('- old lesson')
     expect(markdown).toContain('- 2026-01-04: new lesson')
   })
+
+  it('round-trips lesson text that starts with a bracket', async () => {
+    await appendLesson(workspace, { text: '[lint] is literal text', date: '2026-01-05' })
+
+    const lessons = await readLessons(workspace)
+    expect(lessons).toHaveLength(1)
+    expect(lessons[0]).toMatchObject({ text: '[lint] is literal text', tags: [] })
+
+    const duplicate = await appendLesson(workspace, '[lint] is literal text')
+    expect(duplicate.appended).toBe(false)
+    expect(await readLessons(workspace)).toHaveLength(1)
+  })
+
+  it('serializes concurrent appends', async () => {
+    await Promise.all(
+      Array.from({ length: 12 }, (_, index) =>
+        appendLesson(workspace, `concurrent lesson ${index}`)
+      )
+    )
+
+    expect(await readLessons(workspace)).toHaveLength(12)
+  })
 })

@@ -30,6 +30,8 @@ describe('context diff arguments', () => {
       'diff',
       '--diff-filter=AMRT',
       '-U15',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
       '--cached',
     ])
   })
@@ -37,7 +39,16 @@ describe('context diff arguments', () => {
   it('uses a three-dot range for pull request refs', () => {
     expect(
       buildContextDiffArgs({ workspace: '/repo', baseSha: 'base123', headSha: 'head456' })
-    ).toEqual(['-C', '/repo', 'diff', '--diff-filter=AMRT', '-U15', 'base123...head456'])
+    ).toEqual([
+      '-C',
+      '/repo',
+      'diff',
+      '--diff-filter=AMRT',
+      '-U15',
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      'base123...head456',
+    ])
   })
 
   it('rejects unsafe refs', () => {
@@ -84,6 +95,21 @@ describe('parseDiffFileContexts', () => {
     )
 
     expect(files[0].filePath).toBe('src/file name.ts')
+  })
+
+  it('does not treat hunk content as file headers and decodes quoted paths', () => {
+    const files = parseDiffFileContexts(
+      [
+        'diff --git "a/src/caf\\303\\251.ts" "b/src/caf\\303\\251.ts"',
+        '--- "a/src/caf\\303\\251.ts"',
+        '+++ "b/src/caf\\303\\251.ts"',
+        '@@ -1 +1 @@',
+        '+++ helperFunction()',
+      ].join('\n')
+    )
+
+    expect(files[0].filePath).toBe('src/café.ts')
+    expect(files[0].identifiers).toContain('helperFunction')
   })
 })
 
@@ -153,6 +179,42 @@ describe('extractSignaturesFromSource', () => {
     ).toMatchObject({
       exported: true,
     })
+  })
+
+  it('omits initializer implementations and supports unparenthesized arrows', () => {
+    const signatures = extractSignaturesFromSource(
+      [
+        'export function withCallback(cb = () => internalValue, retries = 2) {}',
+        'export function retry(caféCount: number = 2) {}',
+        'export const single = value => value',
+      ].join('\n'),
+      'src/callbacks.ts'
+    )
+
+    const callback = signatures.find((signature) => signature.name === 'withCallback')
+    expect(callback?.signature).toContain('cb = …')
+    expect(callback?.signature).toContain('retries = 2')
+    expect(callback?.signature).not.toContain('internalValue')
+    expect(signatures.find((signature) => signature.name === 'single')?.signature).toBe(
+      'const single = value =>'
+    )
+    expect(signatures.find((signature) => signature.name === 'retry')?.signature).toBe(
+      'function retry(caféCount: number = 2)'
+    )
+  })
+
+  it('does not mark methods on local classes as exported', () => {
+    const signatures = extractSignaturesFromSource(
+      [
+        'export function makeService() {',
+        '  class LocalService { run(): void {} }',
+        '  return new LocalService()',
+        '}',
+      ].join('\n'),
+      'src/local-service.ts'
+    )
+
+    expect(signatures.some((signature) => signature.name === 'run')).toBe(false)
   })
 })
 
@@ -229,6 +291,21 @@ describe('workspace scanning', () => {
     expect(result.schemas[2].excerpt).toContain('CREATE TABLE')
   })
 
+  it('supports uppercase SQL extensions and independently quoted schema names', async () => {
+    await write(
+      'migrations/001.SQL',
+      'CREATE TABLE "public"."accounts" (\n  id text\n);\n'
+    )
+    const changed: DiffFileContext = {
+      filePath: 'src/changed.ts',
+      diff: '',
+      identifiers: ['accounts'],
+    }
+
+    const result = await collectSchemaContext(workspace, [changed])
+    expect(result.schemas[0]).toMatchObject({ kind: 'sql', name: 'accounts' })
+  })
+
   it('packs wide diff, signatures, schema context, and lessons', async () => {
     await write(
       'src/definitions.ts',
@@ -244,20 +321,26 @@ describe('workspace scanning', () => {
     await git(workspace, ['config', 'user.email', 'test@example.com'])
     await git(workspace, ['config', 'user.name', 'Test'])
     await git(workspace, ['add', '.'])
-    await git(workspace, ['commit', '-m', 'initial'])
+    await git(workspace, ['commit', '--no-gpg-sign', '-m', 'initial'])
 
     await write(
       'src/consumer.ts',
       'import { helperFunction } from "./definitions"\nexport const value = helperFunction("user")\n'
     )
     await git(workspace, ['add', 'src/consumer.ts'])
+    await write(
+      'src/definitions.ts',
+      'export function helperFunction(input: string, unstagedOnly: boolean): string { return input }\n'
+    )
 
     const packed = await packContext({ workspace })
 
     expect(packed.diff).toContain('diff --git a/src/consumer.ts b/src/consumer.ts')
-    expect(
-      packed.signatures.some((signature) => signature.name === 'helperFunction')
-    ).toBe(true)
+    const helperSignature = packed.signatures.find(
+      (signature) => signature.name === 'helperFunction'
+    )
+    expect(helperSignature).toBeDefined()
+    expect(helperSignature?.signature).not.toContain('unstagedOnly')
     expect(packed.lessons[0]?.text).toBe('Check callers before changing signatures')
     expect(packed.prompt).toContain('## Lessons learned')
     expect(packed.prompt).toContain('## Cross-file signatures')
