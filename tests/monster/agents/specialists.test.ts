@@ -73,7 +73,7 @@ describe('formatPackedContext', () => {
         {
           route: '/',
           viewport: 'desktop',
-          text: '{"token":"embedded-json-secret"}',
+          text: '{"token":"embedded-json-secret\\"escaped-suffix"}',
         },
       ],
       pageErrors: [],
@@ -106,6 +106,7 @@ describe('formatPackedContext', () => {
     })
 
     expect(formatted).not.toContain('embedded-json-secret')
+    expect(formatted).not.toContain('escaped-suffix')
     expect(formatted).not.toContain('embedded-url-secret')
     expect(formatted).not.toContain('embedded raw stdout secret')
     expect(formatted).not.toContain('embedded raw stderr secret')
