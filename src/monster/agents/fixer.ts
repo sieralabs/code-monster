@@ -972,10 +972,13 @@ const decodeGitQuotedPath = (path: string): string => {
   return Buffer.from(bytes).toString('utf8')
 }
 
-const diffGitTokens = (line: string): string[] =>
-  [...line.matchAll(/"((?:\\.|[^"])*)"|(\S+)/g)].map((match) =>
+const diffGitTokens = (line: string): string[] => {
+  const unquoted = line.match(/^a\/(.*?) b\/(.*)$/)
+  if (unquoted) return [unquoted[1], unquoted[2]]
+  return [...line.matchAll(/"((?:\\.|[^"])*)"|(\S+)/g)].map((match) =>
     match[1] === undefined ? match[2] : decodeGitQuotedPath(match[1])
   )
+}
 
 const traditionalPatchPath = (line: string): string | undefined => {
   const value = line.slice(4).trim()
@@ -984,7 +987,7 @@ const traditionalPatchPath = (line: string): string | undefined => {
     const end = value.match(/^"((?:\\.|[^"])*)"/)?.[1]
     return end === undefined ? undefined : decodeGitQuotedPath(end)
   }
-  return value.split(/\s+/)[0]
+  return value
 }
 
 const hunkLineCounts = (line: string): { oldLines: number; newLines: number } | null => {
