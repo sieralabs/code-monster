@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { execa } from 'execa'
 
 export interface CommandExecutionRequest {
@@ -92,8 +92,14 @@ const sandboxEnvironment = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   return allowed
 }
 
-export const sandboxSupported = (): boolean =>
-  process.platform === 'linux' && existsSync('/usr/bin/unshare')
+let sandboxSupportProbe: boolean | undefined
+
+export const sandboxSupported = (): boolean => {
+  if (process.platform !== 'linux' || !existsSync('/usr/bin/unshare')) return false
+  sandboxSupportProbe ??=
+    spawnSync('/usr/bin/unshare', ['-Urm', 'true'], { stdio: 'ignore' }).status === 0
+  return sandboxSupportProbe
+}
 
 const validSandboxPath = (path: string): boolean =>
   !path.includes('\n') && !path.includes('\r')
@@ -135,11 +141,16 @@ const overlayChangedPaths = (directory: string): string[] => {
 
 const trackedFiles = (workspace: string): Set<string> => {
   try {
-    const stdout = execFileSync('git', ['-C', workspace, 'ls-files'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    })
-    return new Set(stdout.split('\n').filter(Boolean))
+    const stdout = execFileSync(
+      'git',
+      ['-C', workspace, '-c', 'core.quotePath=false', 'ls-files', '-z'],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 64 * 1024 * 1024,
+      }
+    )
+    return new Set(stdout.split('\0').filter(Boolean))
   } catch {
     return new Set()
   }
@@ -332,7 +343,11 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
       sandboxTrackedChanges.push(
         ...overlayChangedPaths(overlayUpper)
           .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
-          .filter((path) => trackedBeforeRun.has(path))
+          .filter(
+            (path) =>
+              trackedBeforeRun.has(path) ||
+              [...trackedBeforeRun].some((tracked) => tracked.startsWith(`${path}/`))
+          )
       )
       await execa('rm', ['-rf', overlayBase], { reject: false })
     })

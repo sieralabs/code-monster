@@ -14,7 +14,7 @@ import { packContext, type PackedContext } from './context-packer.js'
 import { runGatekeeper, type GatekeeperResult } from './gatekeeper.js'
 import { runRustRuntime, type RustRuntimeResult } from './runtime-rust.js'
 import { runRuntimeUIAudit } from './runtime-ui.js'
-import { createVerificationCommandRunner } from './sandbox.js'
+import { createVerificationCommandRunner, sandboxSupported } from './sandbox.js'
 
 export interface PipelineRuntimeResult {
   ui?: UIAuditBundle
@@ -167,7 +167,9 @@ export const runPipeline = async (
     const uiDecision =
       options.runtimeUI === false
         ? { run: false, reason: 'UI runtime inspection disabled' }
-        : await shouldInspectUI(reviewWorkspace, changedFiles)
+        : !sandboxSupported()
+          ? { run: false, reason: 'Sandboxed UI inspection is unavailable' }
+          : await shouldInspectUI(reviewWorkspace, changedFiles)
     const runRust = options.runtimeRust !== false && rustFiles.length > 0
     if (!uiDecision.run) runtime.uiSkippedReason = uiDecision.reason
     if (!runRust) {

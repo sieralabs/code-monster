@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
+import { sandboxSupported } from '../../src/monster/sandbox.js'
 import { runRuntimeUIAudit } from '../../src/monster/runtime-ui'
 
 const chromeOnPath = (): string | undefined => {
@@ -33,7 +34,9 @@ ${ignoreSigterm ? "process.on('SIGTERM', () => {})\n" : ''}http.createServer((re
   )
 }
 
-describe('runRuntimeUIAudit integration', () => {
+const sandboxDescribe = sandboxSupported() ? describe : describe.skip
+
+sandboxDescribe('runRuntimeUIAudit integration', () => {
   test.skipIf(!chromeOnPath())(
     'starts a dev server, captures both viewport screenshots, and stops cleanly',
     async () => {
