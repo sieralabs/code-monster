@@ -1,5 +1,5 @@
 import { generateObject } from 'ai'
-import type { z } from 'zod'
+import { z } from 'zod'
 
 const structuredOutputMode = (): 'schema' | 'json-object' => {
   const explicit = process.env.MONSTER_STRUCTURED_OUTPUT?.toLowerCase()
@@ -32,6 +32,11 @@ export const generateValidatedObject = async <Schema extends z.ZodTypeAny>(
   const callGenerateObject = generateObject as unknown as (
     input: Record<string, unknown>
   ) => Promise<{ object: unknown }>
+  const jsonSchema = JSON.stringify(z.toJSONSchema(options.schema))
+  const jsonInstruction = `Return only one valid JSON object matching the logical schema ${options.schemaName}: ${options.schemaDescription}. JSON schema: ${jsonSchema}. Do not use markdown or prose.`
+  const messagesWithInstruction = Array.isArray(options.messages)
+    ? [...options.messages, { role: 'user', content: jsonInstruction }]
+    : options.messages
   const input =
     structuredOutputMode() === 'schema'
       ? {
@@ -47,11 +52,11 @@ export const generateValidatedObject = async <Schema extends z.ZodTypeAny>(
           model: options.model,
           output: 'no-schema',
           ...(options.messages
-            ? { messages: options.messages }
+            ? { messages: messagesWithInstruction }
             : {
                 prompt: `${options.prompt ?? ''}
 
-Return only one valid JSON object matching the logical schema ${options.schemaName}: ${options.schemaDescription}. Do not use markdown or prose.`,
+${jsonInstruction}`,
               }),
         }
 
