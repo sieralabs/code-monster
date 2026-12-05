@@ -686,13 +686,19 @@ const traditionalPatchPath = (line: string): string | undefined => {
 
 export const filesChangedByPatch = (patch: string): string[] => {
   const files: string[] = []
+  let inHunk = false
   for (const line of patch.split('\n')) {
     if (line.startsWith('diff --git ')) {
+      inHunk = false
       const tokens = diffGitTokens(line.slice('diff --git '.length))
       files.push(...tokens.slice(0, 2).filter((token): token is string => Boolean(token)))
       continue
     }
-    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
+    if (line.startsWith('@@')) {
+      inHunk = true
+      continue
+    }
+    if (!inHunk && (line.startsWith('--- ') || line.startsWith('+++ '))) {
       const destination = traditionalPatchPath(line)
       if (destination) files.push(destination)
     }
@@ -741,13 +747,13 @@ const applyPatchToWorkspace = async (
 ): Promise<void> => {
   const patchFile = join(parent, 'apply.patch')
   await writeFile(patchFile, patch, 'utf8')
-  await gitOrThrow(workspace, ['apply', '--whitespace=nowarn', patchFile])
+  await gitOrThrow(workspace, ['apply', '--index', '--whitespace=nowarn', patchFile])
 }
 
 export const findingFingerprint = (finding: Finding): string =>
   createHash('sha256')
     .update(
-      `${finding.file.replaceAll('\\', '/')}\0${finding.line}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+      `${finding.file.replaceAll('\\', '/')}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
     )
     .digest('hex')
     .slice(0, 16)
@@ -976,6 +982,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
                 const rollback = await gitResult(workspace, [
                   'apply',
                   '-R',
+                  '--index',
                   '--whitespace=nowarn',
                   patchFile,
                 ])
