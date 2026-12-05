@@ -152,6 +152,7 @@ export const runPipeline = async (
 
     const packedContext = await deps.packContext({
       workspace: reviewWorkspace,
+      lessonWorkspace: workspace,
       baseSha: options.baseSha,
       headSha: options.headSha,
     })

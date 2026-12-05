@@ -32,6 +32,7 @@ export interface ContextPackOptions {
   baseSha?: string
   headSha?: string
   memoryFile?: string
+  lessonWorkspace?: string
   maxDiffChars?: number
   maxFilesToScan?: number
   maxSignatures?: number
@@ -1600,7 +1601,10 @@ export const packContext = async (
   } finally {
     await rm(snapshotDirectory, { recursive: true, force: true }).catch(() => {})
   }
-  const lessons = await readLessons(workspace, options.memoryFile ?? AI_LESSONS_FILE)
+  const lessons = await readLessons(
+    options.lessonWorkspace ?? workspace,
+    options.memoryFile ?? AI_LESSONS_FILE
+  )
 
   const packed = {
     diff,
