@@ -154,50 +154,63 @@ export const spawnSandboxedProcess = (
   mkdirSync(dependencyMirror, { recursive: true, mode: 0o700 })
   mkdirSync(dependencyUpper, { recursive: true, mode: 0o700 })
   mkdirSync(dependencyWork, { recursive: true, mode: 0o700 })
+  const sandboxRoot = join(overlayBase, 'root')
+  mkdirSync(sandboxRoot, { recursive: true, mode: 0o700 })
 
   const script = `
 set -eu
 mount --make-rprivate /
+ROOT="$MONSTER_SANDBOX_ROOT"
+mkdir -p "$ROOT/tmp" "$ROOT/mnt" "$ROOT/media" "$ROOT/srv" "$ROOT/run" "$ROOT/usr" "$ROOT/etc" "$ROOT/var/tmp" "$ROOT/opt"
+ln -s usr/bin "$ROOT/bin"
+ln -s usr/lib "$ROOT/lib"
+ln -s usr/lib64 "$ROOT/lib64"
+mount --bind /usr "$ROOT/usr"
+mount -o remount,bind,ro "$ROOT/usr"
+for file in /etc/resolv.conf /etc/nsswitch.conf /etc/hosts /etc/passwd /etc/group; do
+  [ -f "$file" ] && cp "$file" "$ROOT/etc/" 2>/dev/null || true
+done
 if [ -d "$MONSTER_SANDBOX_DEPS" ]; then
   mount --bind "$MONSTER_SANDBOX_DEPS" "$MONSTER_SANDBOX_DEPMIRROR"
   mount -o remount,bind,ro "$MONSTER_SANDBOX_DEPMIRROR"
 fi
-mount --bind "$MONSTER_SANDBOX_SOURCE" /tmp
-mount -o remount,bind,ro /tmp
-mount -t overlay overlay -o lowerdir=/tmp,upperdir="$MONSTER_SANDBOX_UPPER",workdir="$MONSTER_SANDBOX_WORK" /tmp
-mkdir -p /tmp/node_modules
-mount --bind "$MONSTER_SANDBOX_NODE" /mnt
-mount -o remount,bind,ro /mnt
+mount --bind "$MONSTER_SANDBOX_SOURCE" "$ROOT/tmp"
+mount -o remount,bind,ro "$ROOT/tmp"
+mount -t overlay overlay -o lowerdir="$ROOT/tmp",upperdir="$MONSTER_SANDBOX_UPPER",workdir="$MONSTER_SANDBOX_WORK" "$ROOT/tmp"
+mkdir -p "$ROOT/tmp/node_modules"
+mount --bind "$MONSTER_SANDBOX_NODE" "$ROOT/mnt"
+mount -o remount,bind,ro "$ROOT/mnt"
 if [ "$MONSTER_SANDBOX_HAS_DEPS" = "1" ]; then
-  mount -t overlay overlay -o lowerdir="$MONSTER_SANDBOX_DEPMIRROR",upperdir="$MONSTER_SANDBOX_DEPUPPER",workdir="$MONSTER_SANDBOX_DEPWORK" /tmp/node_modules
+  mount -t overlay overlay -o lowerdir="$MONSTER_SANDBOX_DEPMIRROR",upperdir="$MONSTER_SANDBOX_DEPUPPER",workdir="$MONSTER_SANDBOX_DEPWORK" "$ROOT/tmp/node_modules"
 fi
-if [ -d "$MONSTER_SANDBOX_CARGO" ]; then
-  mount --bind "$MONSTER_SANDBOX_CARGO" /media
-  mount -o remount,bind,ro /media
-else
-  mount -t tmpfs tmpfs /media
+mount -t tmpfs tmpfs "$ROOT/media"
+mkdir -p "$ROOT/media/bin" "$ROOT/media/registry"
+if [ -d "$MONSTER_SANDBOX_CARGO/bin" ]; then
+  mount --bind "$MONSTER_SANDBOX_CARGO/bin" "$ROOT/media/bin"
+  mount -o remount,bind,ro "$ROOT/media/bin"
+fi
+if [ -d "$MONSTER_SANDBOX_CARGO/registry" ]; then
+  mount --bind "$MONSTER_SANDBOX_CARGO/registry" "$ROOT/media/registry"
+  mount -o remount,bind,ro "$ROOT/media/registry"
 fi
 if [ -d "$MONSTER_SANDBOX_RUSTUP" ]; then
-  mount --bind "$MONSTER_SANDBOX_RUSTUP" /srv
-  mount -o remount,bind,ro /srv
+  mount --bind "$MONSTER_SANDBOX_RUSTUP" "$ROOT/srv"
+  mount -o remount,bind,ro "$ROOT/srv"
 else
-  mount -t tmpfs tmpfs /srv
+  mount -t tmpfs tmpfs "$ROOT/srv"
 fi
-if [ "$MONSTER_SANDBOX_SOURCE" != "/tmp" ] && [ "$MONSTER_SANDBOX_SOURCE" != "/" ]; then
-  mount -t tmpfs tmpfs "$MONSTER_SANDBOX_SOURCE" 2>/dev/null || true
-fi
-mount -t tmpfs tmpfs /home
-mount -t tmpfs tmpfs /var/tmp
-mount -t tmpfs tmpfs /opt
+mount -t tmpfs tmpfs "$ROOT/run"
 if [ -d "$MONSTER_SANDBOX_BUN" ]; then
-  mount --bind "$MONSTER_SANDBOX_BUN" /run
-  mount -o remount,bind,ro /run
-else
-  mount -t tmpfs tmpfs /run
+  mkdir -p "$ROOT/run/bin"
+  if [ -d "$MONSTER_SANDBOX_BUN/bin" ]; then
+    mount --bind "$MONSTER_SANDBOX_BUN/bin" "$ROOT/run/bin"
+    mount -o remount,bind,ro "$ROOT/run/bin"
+  fi
 fi
-unset MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN MONSTER_SANDBOX_DEPUPPER MONSTER_SANDBOX_DEPWORK
-cd /tmp
-exec "$@"
+mount -t tmpfs tmpfs "$ROOT/var/tmp"
+mount -t tmpfs tmpfs "$ROOT/opt"
+unset MONSTER_SANDBOX_ROOT MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN MONSTER_SANDBOX_DEPUPPER MONSTER_SANDBOX_DEPWORK
+exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; exec "$@"' monster-sandbox "$@"
 `
 
   const sandboxCommand = options.command.startsWith(`${nodeRoot}/`)
@@ -230,6 +243,7 @@ exec "$@"
       ...execaOptions,
       env: {
         ...sandboxEnvironment(options.env),
+        MONSTER_SANDBOX_ROOT: sandboxRoot,
         MONSTER_SANDBOX_SOURCE: source,
         MONSTER_SANDBOX_DEPS: dependencySource,
         MONSTER_SANDBOX_DEPMIRROR: dependencyMirror,
