@@ -124,7 +124,6 @@ const trustedLessonMemory = async (workspace: string) => {
   const gitCommonDir = (
     await execa('git', ['-C', workspace, 'rev-parse', '--git-common-dir'], {
       env: {
-        GIT_CONFIG_COUNT: undefined,
         GIT_INDEX_FILE: undefined,
         GIT_DIR: undefined,
         GIT_WORK_TREE: undefined,
