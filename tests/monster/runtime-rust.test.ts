@@ -199,7 +199,7 @@ describe('rustModuleForFile', () => {
   test('recognizes quoted Cargo target tables before narrowing', () => {
     const cwd = writeRustFixture({
       'Cargo.toml':
-        '[package]\nname = "fixture"\nversion = "0.1.0"\n\n[["bin"]]\npath = "src/entry.rs"\n',
+        '[package]\nname = "fixture"\nversion = "0.1.0"\n\n[["bin"]]\n"path" = "src/entry.rs"\n',
       'src/lib.rs': '#[path = "shared.rs"]\nmod lib_side;\n',
       'src/entry.rs': '#[path = "shared.rs"]\nmod bin_side;\n',
       'src/shared.rs': '',

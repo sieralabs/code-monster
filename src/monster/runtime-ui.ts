@@ -519,21 +519,12 @@ export const inspectUI = async (
             })
           })
 
-          let foreignOrigin = false
           try {
             await page.goto(new URL(route, baseUrl).toString(), {
               waitUntil: 'load',
               timeout: navigationTimeoutMs,
             })
             await page.waitForTimeout(settleMs)
-            if (new URL(page.url()).origin !== selectedOrigin) {
-              foreignOrigin = true
-              pageErrors.push({
-                route,
-                viewport: viewport.name,
-                message: `Navigation redirected to unexpected origin: ${page.url()}`,
-              })
-            }
           } catch (error) {
             pageErrors.push({
               route,
@@ -542,7 +533,19 @@ export const inspectUI = async (
             })
           }
 
+          const finalUrl = page.url()
+          let foreignOrigin = true
+          try {
+            foreignOrigin = new URL(finalUrl).origin !== selectedOrigin
+          } catch {
+            foreignOrigin = true
+          }
           if (foreignOrigin) {
+            pageErrors.push({
+              route,
+              viewport: viewport.name,
+              message: `Navigation ended at unexpected origin: ${finalUrl}`,
+            })
             await page.close()
             continue
           }

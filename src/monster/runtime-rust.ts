@@ -149,6 +149,14 @@ const decodeTomlString = (value: string, doubleQuoted: boolean): string => {
   }
 }
 
+const decodeTomlKey = (key: string): string => {
+  if (key.startsWith("'") && key.endsWith("'")) return key.slice(1, -1)
+  if (key.startsWith('"') && key.endsWith('"')) {
+    return decodeTomlString(key.slice(1, -1), true)
+  }
+  return key
+}
+
 const discoverConventionTargetRoots = (
   manifestDirectory: string,
   ...relativeParts: string[]
@@ -214,13 +222,15 @@ const readCargoTargets = (manifest: string): CargoTargetInfo => {
     }
 
     if (section === 'other') continue
-    const pathMatch = line.match(/^path\s*=\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)')/)
-    if (!pathMatch) continue
+    const pathMatch = line.match(
+      /^((?:[A-Za-z0-9_-]+)|"(?:\\.|[^"\\])*"|'[^']*')\s*=\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)')/
+    )
+    if (!pathMatch || decodeTomlKey(pathMatch[1] ?? '') !== 'path') continue
 
-    const doubleQuoted = pathMatch[1] !== undefined
+    const doubleQuoted = pathMatch[2] !== undefined
     const targetPath = resolve(
       manifestDirectory,
-      decodeTomlString(pathMatch[1] ?? pathMatch[2] ?? '', doubleQuoted)
+      decodeTomlString(pathMatch[2] ?? pathMatch[3] ?? '', doubleQuoted)
     )
     targetRoots.add(canonicalPath(targetPath))
     if (section === 'lib') libraryRoot = targetPath

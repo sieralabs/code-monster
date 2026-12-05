@@ -19,7 +19,7 @@ vi.mock('playwright', () => ({
 
 type Handler = (value: unknown) => void
 
-const makePage = (finalUrl = 'http://127.0.0.1:3099/') => {
+const makePage = (finalUrl = 'http://127.0.0.1:3099/', gotoFails = false) => {
   const handlers = new Map<string, Handler[]>()
   const page: any = {
     on: vi.fn((event: string, handler: Handler) => {
@@ -51,6 +51,7 @@ const makePage = (finalUrl = 'http://127.0.0.1:3099/') => {
         url: () => 'http://app.test/',
         request: () => ({ method: () => 'GET', resourceType: () => 'document' }),
       })
+      if (gotoFails) throw new Error('navigation timeout')
     }),
     waitForTimeout: vi.fn(async () => {}),
     url: vi.fn(() => finalUrl),
@@ -60,11 +61,11 @@ const makePage = (finalUrl = 'http://127.0.0.1:3099/') => {
   return page
 }
 
-const installBrowserMock = (finalUrl?: string) => {
+const installBrowserMock = (finalUrl?: string, gotoFails = false) => {
   const pages: any[] = []
   const context = {
     newPage: vi.fn(async () => {
-      const page = makePage(finalUrl)
+      const page = makePage(finalUrl, gotoFails)
       pages.push(page)
       return page
     }),
@@ -166,6 +167,26 @@ describe('inspectUI', () => {
       error.message.includes('unexpected origin')
     )
     expect(redirectErrors).toHaveLength(2)
+  })
+
+  test('skips foreign-origin screenshots after navigation failures', async () => {
+    installBrowserMock('http://evil.test/', true)
+    const outputDir = mkdtempSync(join(tmpdir(), 'monster-ui-audit-'))
+
+    const bundle = await inspectUI('http://127.0.0.1:3099', {
+      routes: ['/'],
+      outputDir,
+      settleMs: 0,
+    })
+
+    expect(bundle.passed).toBe(false)
+    expect(bundle.screenshots).toEqual([])
+    expect(
+      bundle.pageErrors.filter((error) => error.message.includes('Navigation failed'))
+    ).toHaveLength(2)
+    expect(
+      bundle.pageErrors.filter((error) => error.message.includes('unexpected origin'))
+    ).toHaveLength(2)
   })
 
   test('creates a unique default output directory for each audit', async () => {
