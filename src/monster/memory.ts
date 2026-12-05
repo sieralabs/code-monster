@@ -98,7 +98,10 @@ export const readLessons = async (
   fileName = AI_LESSONS_FILE
 ): Promise<LessonEntry[]> => {
   try {
-    return parseLessons(await readFile(memoryFilePath(workspace, fileName), 'utf8'))
+    const path = memoryFilePath(workspace, fileName)
+    const metadata = await lstat(path)
+    if (!metadata.isFile()) return []
+    return parseLessons(await readFile(path, 'utf8'))
   } catch (error) {
     if (isNotFoundError(error)) return []
     throw error

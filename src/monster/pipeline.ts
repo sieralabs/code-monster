@@ -175,7 +175,7 @@ export const runPipeline = async (
 
     const packedContext = await deps.packContext({
       workspace: reviewWorkspace,
-      ...(options.baseSha ? {} : { lessonWorkspace: workspace }),
+      ...(options.baseSha ? { memoryFile: '/dev/null' } : { lessonWorkspace: workspace }),
       baseSha: options.baseSha,
       headSha: resolvedHeadSha,
       forceTwoDotDiff: options.forceTwoDotDiff,
@@ -284,6 +284,7 @@ ${JSON.stringify(runtimeEvidence, null, 2)}
       workspace,
       packedContext: specialistContext,
       gatekeeper,
+      useLessons: !options.baseSha,
     })
     const specialistErrors = [
       specialists.rust.error,

@@ -51,6 +51,7 @@ export interface JudgeOptions {
   validFiles?: readonly string[]
   gatekeeper?: GatekeeperResult
   thresholds?: Partial<JudgeThresholds>
+  useLessons?: boolean
 }
 
 export type SuppressionReason =
@@ -382,11 +383,15 @@ export const judgeFindings = (
   const contextFiles = packedContext?.changedFiles?.map((file) => file.filePath)
   const contextLessons = packedContext?.lessons ?? []
   const validFiles = (options.validFiles ?? contextFiles)?.map(normalizePath)
-  const memoryLessons = [
-    ...lessonLines(contextLessons),
-    ...lessonLines(options.lessons),
-    ...readLessonsFile(options.workspace ?? process.cwd()),
-  ].filter(isSuppressionLesson)
+  const memoryLessons = (
+    options.useLessons === false
+      ? []
+      : [
+          ...lessonLines(contextLessons),
+          ...lessonLines(options.lessons),
+          ...readLessonsFile(options.workspace ?? process.cwd()),
+        ]
+  ).filter(isSuppressionLesson)
   const candidates: Finding[] = []
 
   for (const rawFinding of input) {
