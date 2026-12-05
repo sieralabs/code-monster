@@ -41,3 +41,5 @@ cdk.context.json
 
 # Monster provider credentials (secret, never commit)
 .env.monster
+
+.git-credentials
