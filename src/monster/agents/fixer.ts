@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto'
 import {
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -201,10 +202,24 @@ const linkDependencyDirectory = async (
 }
 
 /** Create a detached, temporary worktree and materialize the exact captured review tree. */
+const copyDependencyDirectory = async (
+  workspace: string,
+  worktree: string,
+  directory: string
+): Promise<void> => {
+  const source = join(workspace, directory)
+  if (!existsSync(source)) return
+  await cp(source, join(worktree, directory), {
+    recursive: true,
+    verbatimSymlinks: true,
+  })
+}
+
 export const prepareFixWorktree = async (options: {
   workspace: string
   headSha?: string
   linkDependencies?: boolean
+  copyDependencies?: boolean
 }): Promise<PreparedFixWorktree> => {
   const workspace = resolve(options.workspace)
   const parent = await mkdtemp(join(tmpdir(), 'monster-fixer-'))
@@ -219,18 +234,33 @@ export const prepareFixWorktree = async (options: {
         ])
       : (await captureReviewState({ workspace })).scanTree
 
+    let checkoutRevision = options.headSha ?? 'HEAD'
+    if (!options.headSha) {
+      const head = await gitResult(workspace, ['rev-parse', '--verify', 'HEAD^{commit}'])
+      if (head.failed) {
+        checkoutRevision = await gitOrThrow(workspace, [
+          'commit-tree',
+          reviewTree,
+          '-m',
+          'code-monster staged review snapshot',
+        ])
+      }
+    }
+
     await gitOrThrow(workspace, [
       'worktree',
       'add',
       '--detach',
       worktree,
-      options.headSha ?? 'HEAD',
+      checkoutRevision,
     ])
     await gitOrThrow(worktree, ['read-tree', reviewTree])
     await gitOrThrow(worktree, ['checkout-index', '-f', '-a'])
     await gitOrThrow(worktree, ['clean', '-fdx'])
 
-    if (options.linkDependencies !== false) {
+    if (options.copyDependencies) {
+      await copyDependencyDirectory(workspace, worktree, 'node_modules')
+    } else if (options.linkDependencies !== false) {
       await linkDependencyDirectory(workspace, worktree, 'node_modules')
     }
 
@@ -262,20 +292,20 @@ const resetWorktreeToBaseline = async (
 
 /** Extract a unified diff when a model wraps it in prose or a markdown fence. */
 export const extractUnifiedDiff = (raw: string): string => {
-  let text = raw.trim()
-  const fence = text.match(/^```(?:diff|patch)?\s*\n([\s\S]*?)\n?```$/i)
-  if (fence) text = fence[1].trim()
+  let text = raw
+  const fenced = raw.trim().match(/^```(?:diff|patch)?\s*\n([\s\S]*?)\n?```$/i)
+  if (fenced) text = fenced[1]
 
   const lines = text.split('\n')
   const start = lines.findIndex(
     (line) => line.startsWith('diff --git ') || line.startsWith('--- ')
   )
-  if (start >= 0) text = lines.slice(start).join('\n').trim()
+  if (start >= 0) text = lines.slice(start).join('\n')
 
   if (!text.includes('+++') || !text.includes('@@')) {
     throw new Error('Generated fix did not contain a valid unified diff')
   }
-  return `${text}\n`
+  return text.endsWith('\n') ? text : `${text}\n`
 }
 
 const truncateText = (text: string, maxLength: number): string =>
@@ -435,7 +465,11 @@ const runRelatedTests = async (
       ? input.changedFiles
       : [input.finding.file]
   )
-  const rustFiles = files.filter((file) => extname(file) === '.rs')
+  const rustFiles = files.filter(
+    (file) =>
+      extname(file) === '.rs' ||
+      /(^|\/)Cargo\.(toml|lock)$/.test(file.replaceAll('\\', '/'))
+  )
   const typeScriptFiles = files.filter((file) =>
     ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts'].includes(extname(file))
   )
@@ -576,18 +610,50 @@ const writePatchArtifact = async (
   }
 }
 
-const unquoteGitPath = (path: string): string =>
-  path.startsWith('"') && path.endsWith('"') ? path.slice(1, -1) : path
+const decodeGitQuotedPath = (path: string): string => {
+  try {
+    return JSON.parse(`"${path}"`) as string
+  } catch {
+    return path.replaceAll('\\"', '"').replaceAll('\\\\', '\\')
+  }
+}
+
+const diffGitTokens = (line: string): string[] =>
+  [...line.matchAll(/"((?:\\.|[^"])*)"|(\S+)/g)].map((match) =>
+    match[1] === undefined ? match[2] : decodeGitQuotedPath(match[1])
+  )
+
+const traditionalPatchPath = (line: string): string | undefined => {
+  const value = line.slice(4).trim()
+  if (!value) return undefined
+  if (value.startsWith('"')) {
+    const end = value.match(/^"((?:\\.|[^"])*)"/)?.[1]
+    return end === undefined ? undefined : decodeGitQuotedPath(end)
+  }
+  return value.split(/\s+/)[0]
+}
 
 export const filesChangedByPatch = (patch: string): string[] => {
   const files: string[] = []
   for (const line of patch.split('\n')) {
-    if (!line.startsWith('diff --git ')) continue
-    const separator = line.indexOf(' b/')
-    if (separator === -1) continue
-    files.push(unquoteGitPath(line.slice(separator + 3).trim()))
+    if (line.startsWith('diff --git ')) {
+      const tokens = diffGitTokens(line.slice('diff --git '.length))
+      const destination = tokens[1]
+      if (destination) files.push(destination)
+      continue
+    }
+    if (line.startsWith('+++ ')) {
+      const destination = traditionalPatchPath(line)
+      if (destination) files.push(destination)
+    }
   }
-  return [...new Set(files.filter((file) => file && file !== '/dev/null'))]
+  return [
+    ...new Set(
+      files
+        .map((file) => file.replace(/^[ab]\//, ''))
+        .filter((file) => file && file !== '/dev/null')
+    ),
+  ]
 }
 
 const validatePatchPaths = (patch: string): void => {
@@ -835,7 +901,18 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
             })
             status = 'applied'
             if (!postApplyVerification.passed) {
-              applyError = `applied, but live workspace verification failed: ${postApplyVerification.failureSummary.join('; ')}`
+              const patchFile = join(dirname(prepared.path), 'apply.patch')
+              const rollback = await gitResult(workspace, [
+                'apply',
+                '-R',
+                '--whitespace=nowarn',
+                patchFile,
+              ])
+              status = rollback.failed ? 'applied' : 'verified'
+              const rollbackNote = rollback.failed
+                ? 'rollback failed; manual cleanup required'
+                : 'patch rolled back'
+              applyError = `live workspace verification failed; ${rollbackNote}: ${postApplyVerification.failureSummary.join('; ')}`
             }
           } catch (error) {
             applyError = errorMessage(error)
