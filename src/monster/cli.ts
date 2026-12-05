@@ -184,6 +184,9 @@ const printHumanResult = (result: PipelineResult): void => {
       `Fixer: ${result.fixer.verifiedCount} verified, ${result.fixer.appliedCount} applied, ${result.fixer.failedCount} failed`
     )
     console.log(`Patches: ${result.fixer.patchPath}`)
+    for (const entry of result.fixer.results) {
+      if (entry.applyError) console.log(`  ${entry.finding.file}: ${entry.applyError}`)
+    }
   }
 }
 
@@ -231,7 +234,10 @@ do
         base=$(git merge-base "$local_sha" "$1/master" 2>/dev/null)
       fi
       if [ -z "$base" ]; then
-        base=$(git hash-object -t tree /dev/null 2>/dev/null)
+        empty_tree=$(git hash-object -t tree /dev/null 2>/dev/null)
+        if [ -n "$empty_tree" ]; then
+          base=$(git commit-tree "$empty_tree" -m "code-monster review baseline" </dev/null 2>/dev/null)
+        fi
       fi
       if [ -z "$base" ]; then
         echo "code-monster: cannot establish review baseline" >&2

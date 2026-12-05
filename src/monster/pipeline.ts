@@ -127,14 +127,15 @@ export const runPipeline = async (
   const reviewWorktree = await prepareFixWorktree({
     workspace,
     headSha: options.headSha,
-    linkDependencies: true,
+    linkDependencies: false,
+    copyDependencies: true,
   })
   const reviewWorkspace = reviewWorktree.path
 
   try {
     const commandRunner = createVerificationCommandRunner({
       workspace: reviewWorkspace,
-      dependencyWorkspace: workspace,
+      dependencyWorkspace: reviewWorkspace,
     })
     const gatekeeper = await deps.runGatekeeper({ cwd: reviewWorkspace, commandRunner })
 
@@ -157,7 +158,11 @@ export const runPipeline = async (
     const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
     const runtime: PipelineRuntimeResult = { errors: [] }
 
-    const rustFiles = changedFiles.filter((file) => extname(file) === '.rs')
+    const rustFiles = changedFiles.filter(
+      (file) =>
+        extname(file) === '.rs' ||
+        /(^|\/)Cargo\.(toml|lock)$/.test(file.replaceAll('\\', '/'))
+    )
     const uiDecision =
       options.runtimeUI === false
         ? { run: false, reason: 'UI runtime inspection disabled' }
