@@ -1047,7 +1047,7 @@ const applyPatchToWorkspace = async (
 export const findingFingerprint = (finding: Finding): string =>
   createHash('sha256')
     .update(
-      `${finding.file.replaceAll('\\', '/')}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+      `${finding.file.replaceAll('\\', '/')}\0${finding.line}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
     )
     .digest('hex')
     .slice(0, 16)
