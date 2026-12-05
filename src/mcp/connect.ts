@@ -6,6 +6,19 @@ export interface McpConnection {
   close: () => Promise<void>
 }
 
+const formatConnectionError = (error: unknown, configuredUrl: string): string => {
+  const message = error instanceof Error ? error.message : String(error)
+  if (!/redirect not followed|redirectPolicy/i.test(message)) return message
+  let configuredOrigin = '[unparseable endpoint]'
+  try {
+    const url = new URL(configuredUrl)
+    configuredOrigin = url.origin
+  } catch {
+    // Do not expose an unparseable endpoint; the SDK error remains useful.
+  }
+  return `${message}. The configured MCP endpoint origin ${configuredOrigin} redirected. MCP redirects are intentionally restricted for security; configure the server URL to its final HTTPS endpoint instead of relying on a cross-origin redirect. Before changing the configuration, independently verify the destination origin and confirm the existing authentication headers are intended for it.`
+}
+
 /**
  * Connects to the MCP servers supplied via the GitHub Action config (NOT a
  * `.mcp.json`). Flue supports remote HTTP/SSE transports only, so each entry
@@ -31,7 +44,7 @@ export const connectMcpServers = async (
           })
         } catch (error) {
           console.error(
-            `[shippie] Failed to connect MCP server "${name}": ${error instanceof Error ? error.message : String(error)}`
+            `[shippie] Failed to connect MCP server "${name}": ${formatConnectionError(error, opts.url)}`
           )
           return null
         }

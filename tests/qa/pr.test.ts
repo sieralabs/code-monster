@@ -18,7 +18,11 @@ const rest = {
   pulls: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
 }
 
-vi.mock('octokit', () => ({ Octokit: vi.fn(() => ({ rest })) }))
+vi.mock('octokit', () => ({
+  Octokit: vi.fn(function Octokit() {
+    return { rest }
+  }),
+}))
 
 import { openOrUpdatePr } from '../../src/qa/pr'
 

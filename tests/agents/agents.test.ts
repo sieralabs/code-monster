@@ -27,7 +27,11 @@ const { mockClient } = vi.hoisted(() => {
 })
 
 // Never touch the real GitHub API.
-vi.mock('octokit', () => ({ Octokit: vi.fn(() => mockClient) }))
+vi.mock('octokit', () => ({
+  Octokit: vi.fn(function Octokit() {
+    return mockClient
+  }),
+}))
 
 import { channel } from '../../src/channels/github'
 import mention from '../../src/agents/mention'

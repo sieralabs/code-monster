@@ -19,7 +19,11 @@ const mockClient = vi.hoisted(() => {
   }
 })
 
-vi.mock('octokit', () => ({ Octokit: vi.fn(() => mockClient) }))
+vi.mock('octokit', () => ({
+  Octokit: vi.fn(function Octokit() {
+    return mockClient
+  }),
+}))
 
 const ref = { owner: 'acme', repo: 'rocket', issueNumber: 7 }
 

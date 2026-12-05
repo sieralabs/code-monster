@@ -94,4 +94,31 @@ describe('connectMcpServers', () => {
     await expect(result.close()).resolves.toBeUndefined()
     expect(closeOk).toHaveBeenCalledTimes(1)
   })
+
+  it('explains how to recover when the MCP SDK blocks a cross-origin redirect', async () => {
+    connectMcpServer.mockRejectedValueOnce(
+      new Error(
+        "Error POSTing to endpoint (HTTP 307): Redirect to https://mcp.example.net/mcp not followed (redirectPolicy: 'same-origin')"
+      )
+    )
+
+    await connectMcpServers({
+      docs: {
+        url: 'https://tools.example.com/secret-token?access=redacted',
+        transport: 'streamable-http',
+      },
+    })
+
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /Failed to connect MCP server "docs".*https:\/\/tools\.example\.com.*final HTTPS endpoint.*cross-origin redirect.*verify the destination origin.*authentication headers/
+      )
+    )
+    expect(console.error).not.toHaveBeenCalledWith(
+      expect.stringContaining('secret-token')
+    )
+    expect(console.error).not.toHaveBeenCalledWith(
+      expect.stringContaining('access=redacted')
+    )
+  })
 })

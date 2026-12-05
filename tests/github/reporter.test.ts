@@ -25,7 +25,11 @@ const mockClient = {
   },
 }
 
-vi.mock('octokit', () => ({ Octokit: vi.fn(() => mockClient) }))
+vi.mock('octokit', () => ({
+  Octokit: vi.fn(function Octokit() {
+    return mockClient
+  }),
+}))
 
 import { createReporter } from '../../src/github/reporter'
 

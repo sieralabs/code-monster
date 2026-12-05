@@ -41,6 +41,12 @@ Fields:
 - `transport` (optional) — `"streamable-http"` or `"sse"`. Inferred when omitted.
 - `headers` (optional) — sent with every request, e.g. for authentication.
 
+### Use the final endpoint URL
+
+Configure each server with its final HTTPS MCP endpoint URL. The upgraded MCP SDK intentionally follows only safe redirects (such as same-origin redirects and HTTPS upgrades on the same host); cross-origin redirects are rejected so that a server cannot silently move requests to another origin. For example, if `https://tools.example.com/mcp` redirects to `https://mcp.example.net/mcp`, configure `https://mcp.example.net/mcp` directly.
+
+Existing configurations that relied on cross-origin redirects must be updated to the destination URL. Before making that change, independently verify the destination origin and confirm that any existing authentication headers are intended for the destination. Do not weaken or bypass the SDK's redirect checks. When a connection is rejected, the connection log includes this guidance, and the affected server is skipped rather than exposing its tools to the agent.
+
 A top-level `{"mcpServers": { ... }}` wrapper is also accepted:
 
 ```json
