@@ -33,6 +33,7 @@ export interface ContextPackOptions {
   headSha?: string
   memoryFile?: string
   lessonWorkspace?: string
+  forceTwoDotDiff?: boolean
   maxDiffChars?: number
   maxFilesToScan?: number
   maxSignatures?: number
@@ -91,7 +92,10 @@ const assertSafeRef = (value: string, label: string): string => {
 
 /** Build the argv for the wide diff used as review context. */
 export const buildContextDiffArgs = (
-  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+  options: Pick<
+    ContextPackOptions,
+    'workspace' | 'baseSha' | 'headSha' | 'forceTwoDotDiff'
+  >
 ): string[] => {
   const args = [
     '-C',
@@ -159,7 +163,10 @@ const resolveBaseObject = async (
 
 /** Capture immutable tree/commit IDs once so the diff and scans describe the same review. */
 export const captureReviewState = async (
-  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+  options: Pick<
+    ContextPackOptions,
+    'workspace' | 'baseSha' | 'headSha' | 'forceTwoDotDiff'
+  >
 ): Promise<ReviewCapture> => {
   if (options.baseSha && options.headSha) {
     const baseInput = assertSafeRef(options.baseSha, 'baseSha')
@@ -177,7 +184,7 @@ export const captureReviewState = async (
         '--verify',
         `${head}^{tree}`,
       ]),
-      useThreeDotDiff: baseResolution.isCommit,
+      useThreeDotDiff: baseResolution.isCommit && options.forceTwoDotDiff !== true,
     }
   }
   if (options.baseSha || options.headSha) {
@@ -255,7 +262,10 @@ const diffFromCapture = async (
 }
 
 export const getWideDiff = async (
-  options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
+  options: Pick<
+    ContextPackOptions,
+    'workspace' | 'baseSha' | 'headSha' | 'forceTwoDotDiff'
+  >
 ): Promise<string> => {
   const { stdout } = await execFileAsync('git', buildContextDiffArgs(options), {
     maxBuffer: 1024 * 1024 * 30,

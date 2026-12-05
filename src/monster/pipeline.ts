@@ -60,6 +60,7 @@ export interface PipelineOptions {
   runtimeUI?: boolean
   runtimeRust?: boolean
   uiRoutes?: string[]
+  forceTwoDotDiff?: boolean
   deps?: Partial<PipelineDependencies>
 }
 
@@ -169,6 +170,7 @@ export const runPipeline = async (
       lessonWorkspace: workspace,
       baseSha: options.baseSha,
       headSha: resolvedHeadSha,
+      forceTwoDotDiff: options.forceTwoDotDiff,
     })
     const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
     const runtime: PipelineRuntimeResult = { errors: [] }

@@ -14,6 +14,7 @@ interface ParsedArgs {
   fix: boolean
   interactive: boolean
   force: boolean
+  directBase: boolean
   help: boolean
 }
 
@@ -35,6 +36,7 @@ const parseArgs = (argv: string[]): ParsedArgs => {
     fix: true,
     interactive: process.stdin.isTTY,
     force: false,
+    directBase: false,
     help: firstIsHelp,
   }
 
@@ -64,6 +66,9 @@ const parseArgs = (argv: string[]): ParsedArgs => {
         break
       case '--no-interactive':
         parsed.interactive = false
+        break
+      case '--direct-base':
+        parsed.directBase = true
         break
       case '--force':
         parsed.force = true
@@ -196,6 +201,7 @@ const runReview = async (args: ParsedArgs): Promise<number> => {
   const result = await runPipeline({
     workspace: args.workspace,
     baseSha: args.baseSha,
+    forceTwoDotDiff: args.directBase,
     headSha: args.headSha,
     fix: args.fix,
     interactive: args.interactive,
@@ -223,9 +229,13 @@ do
       ;;
   esac
 
+  direct_base=""
   case "$remote_sha" in
     *[!0]*)
       base="$remote_sha"
+      if ! git merge-base --is-ancestor "$remote_sha" "$local_sha" 2>/dev/null; then
+        direct_base="--direct-base"
+      fi
       ;;
     *)
       base=$(git merge-base "$local_sha" "$1/HEAD" 2>/dev/null)
@@ -245,7 +255,7 @@ do
       ;;
   esac
 
-  if ! monster review --base "$base" --head "$local_sha" --no-fix --no-interactive; then
+  if ! monster review --base "$base" --head "$local_sha" --no-fix --no-interactive $direct_base; then
     echo "code-monster: push blocked because critical findings exist" >&2
     exit 1
   fi
