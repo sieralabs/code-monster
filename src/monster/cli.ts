@@ -34,7 +34,7 @@ const parseArgs = (argv: string[]): ParsedArgs => {
     workspace: process.cwd(),
     json: false,
     fix: true,
-    interactive: process.stdin.isTTY,
+    interactive: process.stdin.isTTY && !process.env.CI,
     force: false,
     directBase: false,
     help: firstIsHelp,
@@ -82,6 +82,7 @@ const parseArgs = (argv: string[]): ParsedArgs => {
     }
   }
 
+  if (parsed.json) parsed.interactive = false
   if ((parsed.baseSha && !parsed.headSha) || (!parsed.baseSha && parsed.headSha)) {
     throw new Error('--base and --head must be provided together')
   }

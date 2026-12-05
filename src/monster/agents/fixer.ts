@@ -916,8 +916,20 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
             await gitOrThrow(prepared.path, ['apply', '--check', candidatePath])
             await gitOrThrow(prepared.path, ['apply', candidatePath])
             await gitOrThrow(prepared.path, ['add', '-A'])
-            const patchCandidateTree = await gitOrThrow(prepared.path, ['write-tree'])
             const changedFiles = filesChangedByPatch(patch)
+            const candidateWorktree = prepared.path
+            const ignoredCandidateFiles = changedFiles.filter((file) =>
+              existsSync(join(candidateWorktree, file))
+            )
+            if (ignoredCandidateFiles.length > 0) {
+              await gitOrThrow(prepared.path, [
+                'add',
+                '-f',
+                '--',
+                ...ignoredCandidateFiles,
+              ])
+            }
+            const patchCandidateTree = await gitOrThrow(prepared.path, ['write-tree'])
 
             const verification = await verifyFix({
               cwd: prepared.path,
