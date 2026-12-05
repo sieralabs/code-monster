@@ -7,7 +7,11 @@ import { performance } from 'node:perf_hooks'
 import { execa, type ResultPromise } from 'execa'
 import { chromium } from 'playwright'
 import { MONSTER_CONFIG } from './config.js'
-import { safeChildEnvironment } from './sandbox.js'
+import {
+  safeChildEnvironment,
+  sandboxSupported,
+  spawnSandboxedProcess,
+} from './sandbox.js'
 
 export interface UIAuditViewport {
   name: 'desktop' | 'mobile'
@@ -360,21 +364,41 @@ export const startDevServer = async (
   }
 
   const logs = { stdout: '', stderr: '' }
-  const child = execa(plan.command, plan.args, {
-    cwd,
-    env: {
-      ...safeChildEnvironment(options.env),
-      HOST: 'localhost',
-      PORT: String(port),
-    },
-    stdin: 'ignore',
-    stdout: 'pipe',
-    stderr: 'pipe',
-    buffer: false,
-    preferLocal: true,
-    killDescendants: true,
-    reject: false,
-  })
+  const serverEnv = {
+    ...safeChildEnvironment(options.env),
+    HOST: 'localhost',
+    PORT: String(port),
+  }
+  const child = sandboxSupported()
+    ? spawnSandboxedProcess(
+        {
+          workspace: cwd,
+          dependencyWorkspace: cwd,
+          command: plan.command,
+          args: plan.args,
+          env: serverEnv,
+          network: true,
+        },
+        {
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
+          buffer: false,
+          killDescendants: true,
+          reject: false,
+        }
+      )
+    : execa(plan.command, plan.args, {
+        cwd,
+        env: serverEnv,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        buffer: false,
+        preferLocal: true,
+        killDescendants: true,
+        reject: false,
+      })
 
   child.stdout?.on('data', (chunk: Buffer) => {
     logs.stdout = appendTail(logs.stdout, chunk.toString('utf8'))
