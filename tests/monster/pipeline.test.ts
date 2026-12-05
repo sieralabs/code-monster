@@ -109,6 +109,7 @@ describe('runPipeline', () => {
     const result = await runPipeline({
       workspace: workspace(),
       deps: {
+        sandboxSupported: () => true,
         runGatekeeper: async () => {
           events.push('gatekeeper')
           return gatekeeper()
