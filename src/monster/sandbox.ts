@@ -149,7 +149,7 @@ export const spawnSandboxedProcess = (
   const dependencyMirror = join(overlayBase, 'deps')
   const dependencyUpper = join(overlayBase, 'deps-upper')
   const dependencyWork = join(overlayBase, 'deps-work')
-  mkdirSync(overlayUpper, { recursive: true, mode: 0o700 })
+  mkdirSync(join(overlayUpper, 'node_modules'), { recursive: true, mode: 0o700 })
   mkdirSync(overlayWork, { recursive: true, mode: 0o700 })
   mkdirSync(dependencyMirror, { recursive: true, mode: 0o700 })
   mkdirSync(dependencyUpper, { recursive: true, mode: 0o700 })
@@ -213,11 +213,14 @@ unset MONSTER_SANDBOX_ROOT MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_S
 exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; exec "$@"' monster-sandbox "$@"
 `
 
+  const bunHome = join(home, '.bun')
   const sandboxCommand = options.command.startsWith(`${nodeRoot}/`)
     ? `/mnt/${options.command.slice(nodeRoot.length + 1)}`
     : options.command.startsWith(`${cargoHome}/`)
       ? `/media/${options.command.slice(cargoHome.length + 1)}`
-      : options.command
+      : options.command.startsWith(`${bunHome}/`)
+        ? `/run/${options.command.slice(bunHome.length + 1)}`
+        : options.command
 
   const sandboxArgs = options.args.map((argument) =>
     argument.startsWith(`${source}/`)
@@ -253,7 +256,7 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
         MONSTER_SANDBOX_UPPER: overlayUpper,
         MONSTER_SANDBOX_WORK: overlayWork,
         MONSTER_SANDBOX_HAS_DEPS: existsSync(dependencySource) ? '1' : '0',
-        MONSTER_SANDBOX_BUN: join(home, '.bun'),
+        MONSTER_SANDBOX_BUN: bunHome,
         MONSTER_SANDBOX_DEPUPPER: dependencyUpper,
         MONSTER_SANDBOX_DEPWORK: dependencyWork,
       },
