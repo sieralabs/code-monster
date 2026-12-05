@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { execa } from 'execa'
 import { runPipeline, type PipelineResult } from './pipeline.js'
 
@@ -279,16 +279,6 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     ['-C', workspace, 'config', '--show-scope', '--get', 'core.hooksPath'],
     { reject: false }
   )
-  if (
-    configuredHooksPath.exitCode === 0 &&
-    hooksPathScope.exitCode === 0 &&
-    !hooksPathScope.stdout.startsWith('local') &&
-    !force
-  ) {
-    throw new Error(
-      `Refusing to modify shared core.hooksPath from ${hooksPathScope.stdout.trim()}; use --force only if this installation should affect every repository using it`
-    )
-  }
   let hooksDir: string
   if (configuredHooksPath.exitCode === 0 && configuredHooksPath.stdout.trim()) {
     const topLevel = await gitOutput(workspace, ['rev-parse', '--show-toplevel'])
@@ -297,6 +287,24 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     const commonDirOutput = await gitOutput(workspace, ['rev-parse', '--git-common-dir'])
     const commonDir = resolve(workspace, commonDirOutput)
     hooksDir = join(commonDir, 'hooks')
+  }
+  if (
+    configuredHooksPath.exitCode === 0 &&
+    hooksPathScope.exitCode === 0 &&
+    !hooksPathScope.stdout.startsWith('local') &&
+    !force
+  ) {
+    const topLevel = await gitOutput(workspace, ['rev-parse', '--show-toplevel'])
+    const relativeHooksDir = relative(topLevel, hooksDir)
+    if (
+      relativeHooksDir === '..' ||
+      relativeHooksDir.startsWith(`..${sep}`) ||
+      isAbsolute(relativeHooksDir)
+    ) {
+      throw new Error(
+        `Refusing to modify shared core.hooksPath at ${hooksDir}; use --force only if this installation should affect every repository using it`
+      )
+    }
   }
   const hookPath = join(hooksDir, 'pre-push')
   await mkdir(hooksDir, { recursive: true })
