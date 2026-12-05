@@ -39,6 +39,7 @@ export interface ContextPackOptions {
   maxSignatures?: number
   maxSchemaBlocks?: number
   maxSchemaChars?: number
+  reviewCapture?: ReviewCapture
 }
 
 export interface DiffFileContext {
@@ -134,6 +135,7 @@ export interface ReviewCapture {
   diffHead: string
   scanTree: string
   useThreeDotDiff: boolean
+  headCommit?: string
 }
 
 const gitChildEnv = (): NodeJS.ProcessEnv => ({
@@ -202,6 +204,7 @@ export const captureReviewState = async (
         `${head}^{tree}`,
       ]),
       useThreeDotDiff: baseResolution.isCommit && options.forceTwoDotDiff !== true,
+      headCommit: head,
     }
   }
   if (options.baseSha || options.headSha) {
@@ -213,13 +216,12 @@ export const captureReviewState = async (
     '--show-object-format',
   ])
   const emptyTree = EMPTY_TREES[objectFormat] ?? EMPTY_TREES.sha1
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let before = emptyTree
+  const resolveOptionalHeadCommit = async (): Promise<string | undefined> => {
     try {
-      before = await gitStdout(options.workspace, [
+      return await gitStdout(options.workspace, [
         'rev-parse',
         '--verify',
-        'HEAD^{tree}',
+        'HEAD^{commit}',
       ])
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -228,25 +230,28 @@ export const captureReviewState = async (
       ) {
         throw error
       }
+      return undefined
     }
+  }
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const beforeCommit = await resolveOptionalHeadCommit()
+    const before = beforeCommit
+      ? await gitStdout(options.workspace, [
+          'rev-parse',
+          '--verify',
+          `${beforeCommit}^{tree}`,
+        ])
+      : emptyTree
     const indexTree = await gitStdout(options.workspace, ['write-tree'])
-    let after = emptyTree
-    try {
-      after = await gitStdout(options.workspace, ['rev-parse', '--verify', 'HEAD^{tree}'])
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (
-        !/ambiguous argument|Needed a single revision|unknown revision/i.test(message)
-      ) {
-        throw error
-      }
-    }
-    if (before === after) {
+    const afterCommit = await resolveOptionalHeadCommit()
+    if (beforeCommit === afterCommit) {
       return {
         diffBase: before,
         diffHead: indexTree,
         scanTree: indexTree,
         useThreeDotDiff: false,
+        headCommit: beforeCommit,
       }
     }
   }
@@ -1690,7 +1695,8 @@ export const packContext = async (
   options: ContextPackOptions
 ): Promise<PackedContext> => {
   const workspace = resolve(options.workspace)
-  const capture = await captureReviewState({ ...options, workspace })
+  const capture =
+    options.reviewCapture ?? (await captureReviewState({ ...options, workspace }))
   const rawDiff = await diffFromCapture(workspace, capture)
   const maxDiffChars = options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS
   const changedFiles = parseDiffFileContexts(rawDiff)

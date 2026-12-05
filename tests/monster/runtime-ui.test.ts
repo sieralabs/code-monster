@@ -106,7 +106,7 @@ describe('runtime-ui helpers', () => {
       command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
       args: ['run', 'dev', '--', '--port', '4321'],
       port: 4321,
-      url: 'http://localhost:4321',
+      url: 'http://127.0.0.1:4321',
     })
   })
 })

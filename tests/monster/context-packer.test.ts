@@ -19,8 +19,19 @@ import { appendLesson } from '../../src/monster/memory'
 
 const execFileAsync = promisify(execFile)
 
+const gitTestEnv = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GIT_INDEX_FILE: undefined,
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_PREFIX: undefined,
+})
+
 const git = async (workspace: string, args: string[]): Promise<void> => {
-  await execFileAsync('git', ['-C', workspace, ...args])
+  await execFileAsync('git', ['-C', workspace, ...args], { env: gitTestEnv() })
 }
 
 describe('context diff arguments', () => {

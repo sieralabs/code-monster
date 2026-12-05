@@ -5,6 +5,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readlink,
   rename,
   rm,
   symlink,
@@ -26,7 +27,7 @@ import { createInterface } from 'node:readline/promises'
 import { execa } from 'execa'
 import { z } from 'zod'
 import { MODELS, MONSTER_CONFIG } from '../config.js'
-import { captureReviewState } from '../context-packer.js'
+import { captureReviewState, type ReviewCapture } from '../context-packer.js'
 import { runGatekeeper, type GatekeeperResult } from '../gatekeeper.js'
 import { appendLesson } from '../memory.js'
 import { runRustRuntime } from '../runtime-rust.js'
@@ -147,6 +148,7 @@ export interface FixerRunResult {
 export interface PreparedFixWorktree {
   path: string
   baselineTree: string
+  capture?: ReviewCapture
   cleanup: () => Promise<void>
 }
 
@@ -155,11 +157,16 @@ const outputText = (value: unknown): string => (typeof value === 'string' ? valu
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
-const gitResult = async (cwd: string, args: string[]) =>
+const gitResult = async (
+  cwd: string,
+  args: string[],
+  options: { input?: string; env?: NodeJS.ProcessEnv } = {}
+) =>
   execa('git', ['-C', cwd, ...args], {
     reject: false,
     timeout: 30_000,
     maxBuffer: 32 * 1024 * 1024,
+    input: options.input,
     env: {
       GIT_INDEX_FILE: undefined,
       GIT_DIR: undefined,
@@ -168,11 +175,16 @@ const gitResult = async (cwd: string, args: string[]) =>
       GIT_OBJECT_DIRECTORY: undefined,
       GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
       GIT_PREFIX: undefined,
+      ...options.env,
     },
   })
 
-const gitRawOrThrow = async (cwd: string, args: string[]): Promise<string> => {
-  const result = await gitResult(cwd, args)
+const gitRawOrThrow = async (
+  cwd: string,
+  args: string[],
+  options: { input?: string; env?: NodeJS.ProcessEnv } = {}
+): Promise<string> => {
+  const result = await gitResult(cwd, args, options)
   if (result.failed) {
     const detail =
       outputText(result.stderr).trim() ||
@@ -225,6 +237,32 @@ const copyDependencyDirectory = async (
   })
 }
 
+const filterOverrideArgs = async (cwd: string): Promise<string[]> => {
+  const result = await gitResult(cwd, ['config', '--get-regexp', '^filter[.]'])
+  if (result.failed && result.exitCode !== 1) {
+    throw new Error(
+      outputText(result.stderr) || 'could not read Git filter configuration'
+    )
+  }
+  const drivers = new Set<string>()
+  for (const line of outputText(result.stdout).split('\n')) {
+    const key = line.split(/\s+/, 1)[0]
+    const match = /^filter\.(.+)\.(?:clean|smudge|process)$/i.exec(key)
+    if (match) drivers.add(match[1])
+  }
+  return [...drivers].flatMap((driver) => [
+    '-c',
+    `filter.${driver}.clean=`,
+    '-c',
+    `filter.${driver}.smudge=`,
+    '-c',
+    `filter.${driver}.process=`,
+  ])
+}
+
+const gitOrThrowWithoutFilters = async (cwd: string, args: string[]): Promise<string> =>
+  gitOrThrow(cwd, [...(await filterOverrideArgs(cwd)), ...args])
+
 export const prepareFixWorktree = async (options: {
   workspace: string
   headSha?: string
@@ -237,6 +275,9 @@ export const prepareFixWorktree = async (options: {
   const worktree = join(parent, 'repo')
 
   try {
+    const stagedCapture = options.headSha
+      ? undefined
+      : await captureReviewState({ workspace })
     const reviewTree =
       options.reviewTree ??
       (options.headSha
@@ -245,26 +286,24 @@ export const prepareFixWorktree = async (options: {
             '--verify',
             `${options.headSha}^{tree}`,
           ])
-        : (await captureReviewState({ workspace })).scanTree)
+        : stagedCapture?.scanTree)
+    if (!reviewTree) throw new Error('Review tree was not captured')
 
-    let checkoutRevision = options.headSha ?? 'HEAD'
-    if (!options.headSha) {
-      const head = await gitResult(workspace, ['rev-parse', '--verify', 'HEAD^{commit}'])
-      if (head.failed) {
-        const emptyTree = await gitOrThrow(workspace, [
-          'hash-object',
-          '-t',
-          'tree',
-          '-w',
-          '/dev/null',
-        ])
-        checkoutRevision = await gitOrThrow(workspace, [
-          'commit-tree',
-          emptyTree,
-          '-m',
-          'code-monster empty review baseline',
-        ])
-      }
+    let checkoutRevision = options.headSha ?? stagedCapture?.headCommit
+    if (!checkoutRevision) {
+      const emptyTree = await gitOrThrow(workspace, [
+        'hash-object',
+        '-t',
+        'tree',
+        '-w',
+        '/dev/null',
+      ])
+      checkoutRevision = await gitOrThrow(workspace, [
+        'commit-tree',
+        emptyTree,
+        '-m',
+        'code-monster empty review baseline',
+      ])
     }
 
     await gitOrThrow(workspace, [
@@ -276,7 +315,7 @@ export const prepareFixWorktree = async (options: {
       checkoutRevision,
     ])
     await gitOrThrow(worktree, ['read-tree', reviewTree])
-    await gitOrThrow(worktree, ['checkout-index', '-f', '-a'])
+    await gitOrThrowWithoutFilters(worktree, ['checkout-index', '-f', '-a'])
     await gitOrThrow(worktree, ['clean', '-fdx'])
 
     if (options.copyDependencies) {
@@ -288,6 +327,7 @@ export const prepareFixWorktree = async (options: {
     return {
       path: worktree,
       baselineTree: reviewTree,
+      capture: stagedCapture,
       cleanup: async () => {
         await gitResult(workspace, ['worktree', 'remove', '--force', worktree])
         await rm(parent, { recursive: true, force: true }).catch(() => {})
@@ -302,12 +342,129 @@ export const prepareFixWorktree = async (options: {
   }
 }
 
+interface WorktreeIndexEntry {
+  mode: string
+  oid: string
+  path: string
+}
+
+const parseGitIndexEntries = (output: string): WorktreeIndexEntry[] => {
+  const entries: WorktreeIndexEntry[] = []
+  for (const record of output.split('\0').filter(Boolean)) {
+    const tab = record.indexOf('\t')
+    if (tab < 0) continue
+    const metadata = record.slice(0, tab).split(/\s+/)
+    if (metadata.length < 2) continue
+    entries.push({ mode: metadata[0], oid: metadata[1], path: record.slice(tab + 1) })
+  }
+  return entries
+}
+
+const hashWorktreeObject = async (
+  worktree: string,
+  path: string,
+  stat: Awaited<ReturnType<typeof lstat>>
+): Promise<{ mode: string; oid: string }> => {
+  if (stat.isSymbolicLink()) {
+    const target = await readlink(join(worktree, path))
+    const result = await gitResult(
+      worktree,
+      ['hash-object', '-w', '--no-filters', '--stdin'],
+      { input: target }
+    )
+    if (result.failed)
+      throw new Error(outputText(result.stderr) || 'git hash-object failed')
+    return { mode: '120000', oid: outputText(result.stdout).trim() }
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Cannot stage unsupported file type in candidate tree: ${path}`)
+  }
+  const result = await gitResult(worktree, [
+    'hash-object',
+    '-w',
+    '--no-filters',
+    '--',
+    path,
+  ])
+  if (result.failed)
+    throw new Error(outputText(result.stderr) || 'git hash-object failed')
+  return {
+    mode: Number(stat.mode) & 0o111 ? '100755' : '100644',
+    oid: outputText(result.stdout).trim(),
+  }
+}
+
+/** Stage the candidate bytes directly as Git objects so attribute clean filters never execute. */
+const writeRawWorktreeTree = async (
+  worktree: string,
+  additionalFiles: readonly string[] = []
+): Promise<string> => {
+  const tempDir = await mkdtemp(join(tmpdir(), 'monster-raw-index-'))
+  const indexPath = join(tempDir, 'index')
+  try {
+    const cachedOutput = await gitRawOrThrow(worktree, [
+      '-c',
+      'core.quotePath=false',
+      'ls-files',
+      '-z',
+      '--cached',
+    ])
+    const untrackedOutput = await gitRawOrThrow(worktree, [
+      '-c',
+      'core.quotePath=false',
+      'ls-files',
+      '-z',
+      '--others',
+      '--exclude-standard',
+    ])
+    const paths = new Set<string>()
+    const entries = new Map<string, WorktreeIndexEntry>()
+    const cachedEntries = parseGitIndexEntries(cachedOutput)
+    const cachedByPath = new Map(cachedEntries.map((entry) => [entry.path, entry]))
+    for (const entry of cachedEntries) paths.add(entry.path)
+    for (const path of untrackedOutput.split('\0').filter(Boolean)) paths.add(path)
+    for (const path of additionalFiles) {
+      if (existsSync(join(worktree, path))) paths.add(path)
+    }
+
+    for (const path of paths) {
+      const cached = cachedByPath.get(path)
+      const absolute = resolveInside(worktree, path)
+      if (!existsSync(absolute)) continue
+      const stat = await lstat(absolute)
+      if (cached?.mode === '160000') {
+        if (stat.isDirectory()) entries.set(path, cached)
+        continue
+      }
+      if (!stat.isFile() && !stat.isSymbolicLink()) continue
+      const object = await hashWorktreeObject(worktree, path, stat)
+      entries.set(path, { ...object, path })
+    }
+
+    const input = [...entries.values()]
+      .map((entry) => `${entry.mode} ${entry.oid}\t${entry.path}\0`)
+      .join('')
+    const update = await gitResult(worktree, ['update-index', '-z', '--index-info'], {
+      input,
+      env: { GIT_INDEX_FILE: indexPath },
+    })
+    if (update.failed) {
+      throw new Error(outputText(update.stderr) || 'git update-index failed')
+    }
+    return await gitRawOrThrow(worktree, ['write-tree'], {
+      env: { GIT_INDEX_FILE: indexPath },
+    })
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+}
+
 const resetWorktreeToBaseline = async (
   worktree: string,
   baselineTree: string
 ): Promise<void> => {
   await gitOrThrow(worktree, ['read-tree', baselineTree])
-  await gitOrThrow(worktree, ['checkout-index', '-f', '-a'])
+  await gitOrThrowWithoutFilters(worktree, ['checkout-index', '-f', '-a'])
   await gitOrThrow(worktree, ['clean', '-fdx'])
 }
 
@@ -459,13 +616,25 @@ const typeScriptTestCommand = (
   const testScript = packageJson.scripts?.test
   if (!testScript) return null
 
-  if (testScript.includes('vitest') || hasDependency(packageJson, 'vitest')) {
+  if (testScript.includes('vitest')) {
     return {
       command: executableName('npx'),
       args: ['vitest', 'related', '--run', ...files],
     }
   }
-  if (testScript.includes('jest') || hasDependency(packageJson, 'jest')) {
+  if (testScript.includes('jest')) {
+    return {
+      command: executableName('npx'),
+      args: ['jest', '--runInBand', '--findRelatedTests', ...files],
+    }
+  }
+  if (hasDependency(packageJson, 'vitest')) {
+    return {
+      command: executableName('npx'),
+      args: ['vitest', 'related', '--run', ...files],
+    }
+  }
+  if (hasDependency(packageJson, 'jest')) {
     return {
       command: executableName('npx'),
       args: ['jest', '--runInBand', '--findRelatedTests', ...files],
@@ -788,7 +957,12 @@ const applyPatchToWorkspace = async (
 ): Promise<void> => {
   const patchFile = join(parent, 'apply.patch')
   await writeFile(patchFile, patch, 'utf8')
-  await gitOrThrow(workspace, ['apply', '--index', '--whitespace=nowarn', patchFile])
+  await gitOrThrowWithoutFilters(workspace, [
+    'apply',
+    '--index',
+    '--whitespace=nowarn',
+    patchFile,
+  ])
 }
 
 export const findingFingerprint = (finding: Finding): string =>
@@ -806,7 +980,7 @@ const ignoreFinding = async (
 ): Promise<void> => {
   const reasonTag = reason.replaceAll(',', ';').replaceAll('[', '(').replaceAll(']', ')')
   await appendLesson(workspace, {
-    text: `${finding.message} is a false positive; do not report it.`,
+    text: `In ${finding.file.replaceAll('\\', '/')}, ${finding.message} is a false positive; do not report it.`,
     tags: [
       'ignored-finding',
       `file:${encodeURIComponent(finding.file.replaceAll('\\', '/'))}`,
@@ -836,6 +1010,15 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
   )
   const results: FixerFindingResult[] = []
   const verifiedPatches: string[] = []
+  const pendingIgnoredFindings: Array<{ finding: Finding; reason: string }> = []
+  let interactiveDecisionsFinished = false
+
+  const flushIgnoredFindings = async (): Promise<void> => {
+    while (pendingIgnoredFindings.length > 0) {
+      const ignored = pendingIgnoredFindings.shift()
+      if (ignored) await ignoreFinding(workspace, ignored.finding, ignored.reason)
+    }
+  }
 
   const interactive = options.interactive ?? Boolean(process.stdin.isTTY)
   const ownsPrompter = interactive && !options.prompter
@@ -913,23 +1096,20 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
               `candidate-${attemptNumber}.patch`
             )
             await writeFile(candidatePath, patch, { encoding: 'utf8', mode: 0o600 })
-            await gitOrThrow(prepared.path, ['apply', '--check', candidatePath])
-            await gitOrThrow(prepared.path, ['apply', candidatePath])
-            await gitOrThrow(prepared.path, ['add', '-A'])
+            await gitOrThrowWithoutFilters(prepared.path, [
+              'apply',
+              '--check',
+              candidatePath,
+            ])
+            await gitOrThrowWithoutFilters(prepared.path, ['apply', candidatePath])
             const changedFiles = filesChangedByPatch(patch)
-            const candidateWorktree = prepared.path
-            const ignoredCandidateFiles = changedFiles.filter((file) =>
-              existsSync(join(candidateWorktree, file))
+            const additionalStagedFiles = changedFiles.filter((file) =>
+              existsSync(join(prepared!.path, file))
             )
-            if (ignoredCandidateFiles.length > 0) {
-              await gitOrThrow(prepared.path, [
-                'add',
-                '-f',
-                '--',
-                ...ignoredCandidateFiles,
-              ])
-            }
-            const patchCandidateTree = await gitOrThrow(prepared.path, ['write-tree'])
+            const patchCandidateTree = await writeRawWorktreeTree(
+              prepared.path,
+              additionalStagedFiles
+            )
 
             const verification = await verifyFix({
               cwd: prepared.path,
@@ -940,8 +1120,10 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
             })
             attempt.verification = verification
 
-            await gitOrThrow(prepared.path, ['add', '-A'])
-            const postVerificationTree = await gitOrThrow(prepared.path, ['write-tree'])
+            const postVerificationTree = await writeRawWorktreeTree(
+              prepared.path,
+              additionalStagedFiles
+            )
             if (postVerificationTree !== patchCandidateTree) {
               attempt.error = 'verification modified the candidate tree'
               attempt.verified = false
@@ -1069,7 +1251,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
           }
         } else {
           ignoreReason = await prompter.reason(finding)
-          await ignoreFinding(workspace, finding, ignoreReason)
+          pendingIgnoredFindings.push({ finding, reason: ignoreReason })
           status = 'ignored'
           includeInSeries = false
         }
@@ -1094,10 +1276,14 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
       })
     }
 
+    interactiveDecisionsFinished = true
+    await flushIgnoredFindings()
+
     if (critical.length > 0) {
       await writePatchArtifact(patchPath, verifiedPatches)
     }
   } finally {
+    if (!interactiveDecisionsFinished) await flushIgnoredFindings().catch(() => {})
     if (prepared) await prepared.cleanup()
     if (ownsPrompter) prompter?.close?.()
   }

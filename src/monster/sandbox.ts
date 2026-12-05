@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { execa } from 'execa'
@@ -38,7 +46,15 @@ export const safeChildEnvironment = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv
     LANG: process.env.LANG ?? 'C.UTF-8',
     CI: process.env.CI,
   }
-  for (const key of ['USER', 'LOGNAME', 'SHELL', 'CARGO_HOME', 'RUSTUP_HOME']) {
+  for (const key of [
+    'USER',
+    'LOGNAME',
+    'SHELL',
+    'CARGO_HOME',
+    'RUSTUP_HOME',
+    'RUSTUP_TOOLCHAIN',
+    'RUSTFLAGS',
+  ]) {
     if (process.env[key]) allowed[key] = process.env[key]
   }
   for (const [key, value] of Object.entries(env ?? {})) {
@@ -94,6 +110,31 @@ const sandboxEnvironment = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
 
 let sandboxSupportProbe: boolean | undefined
 
+const probeSandboxRequirements = (): boolean => {
+  const probeBase = mkdtempSync(join('/var/tmp', 'monster-sandbox-probe-'))
+  try {
+    for (const directory of ['lower', 'upper', 'work', 'merged']) {
+      mkdirSync(join(probeBase, directory), { mode: 0o700 })
+    }
+    const script = [
+      'set -eu',
+      `trap 'umount ${probeBase}/merged 2>/dev/null || true; rm -rf ${probeBase}' EXIT`,
+      'mount --make-rprivate /',
+      `mount -t overlay overlay -o lowerdir=${probeBase}/lower,upperdir=${probeBase}/upper,workdir=${probeBase}/work ${probeBase}/merged`,
+    ].join('\n')
+    return (
+      spawnSync('/usr/bin/unshare', ['-Urm', '/bin/sh', '-c', script], {
+        stdio: 'ignore',
+        env: { PATH: '/usr/bin:/bin' },
+      }).status === 0
+    )
+  } catch {
+    return false
+  } finally {
+    rmSync(probeBase, { recursive: true, force: true })
+  }
+}
+
 export const sandboxSupported = (): boolean => {
   if (
     process.platform !== 'linux' ||
@@ -102,11 +143,7 @@ export const sandboxSupported = (): boolean => {
   ) {
     return false
   }
-  sandboxSupportProbe ??=
-    spawnSync('/usr/bin/unshare', ['-Urm', '/usr/bin/true'], {
-      stdio: 'ignore',
-      env: { PATH: '/usr/bin:/bin' },
-    }).status === 0
+  sandboxSupportProbe ??= probeSandboxRequirements()
   return sandboxSupportProbe
 }
 
@@ -149,20 +186,39 @@ const overlayChangedPaths = (directory: string): string[] => {
 }
 
 const trackedFiles = (workspace: string): Set<string> => {
-  try {
-    const stdout = execFileSync(
-      'git',
-      ['-C', workspace, '-c', 'core.quotePath=false', 'ls-files', '-z'],
-      {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        maxBuffer: 64 * 1024 * 1024,
-      }
-    )
-    return new Set(stdout.split('\0').filter(Boolean))
-  } catch {
+  const gitEnv = {
+    ...process.env,
+    GIT_INDEX_FILE: undefined,
+    GIT_DIR: undefined,
+    GIT_WORK_TREE: undefined,
+    GIT_COMMON_DIR: undefined,
+    GIT_OBJECT_DIRECTORY: undefined,
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+    GIT_PREFIX: undefined,
+  }
+  const insideWorkTree = spawnSync(
+    'git',
+    ['-C', workspace, 'rev-parse', '--is-inside-work-tree'],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: gitEnv,
+    }
+  )
+  if (insideWorkTree.status !== 0 || insideWorkTree.stdout.trim() !== 'true') {
     return new Set()
   }
+  const stdout = execFileSync(
+    'git',
+    ['-C', workspace, '-c', 'core.quotePath=false', 'ls-files', '-z'],
+    {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 64 * 1024 * 1024,
+      env: gitEnv,
+    }
+  )
+  return new Set(stdout.split('\0').filter(Boolean))
 }
 
 const trackedDirectoryPrefixes = (tracked: ReadonlySet<string>): Set<string> => {
@@ -183,6 +239,7 @@ interface SandboxLaunchOptions {
   args: readonly string[]
   env?: NodeJS.ProcessEnv
   network?: boolean
+  networkProxy?: { targetPort: number }
 }
 
 type ExecaProcess = ReturnType<typeof execa>
@@ -228,6 +285,34 @@ export const spawnSandboxedProcess = (
   mkdirSync(sandboxRoot, { recursive: true, mode: 0o700 })
   const trackedBeforeRun = trackedFiles(source)
   const trackedPrefixes = trackedDirectoryPrefixes(trackedBeforeRun)
+  const trackedManifest = join(overlayBase, 'tracked-files')
+  const hiddenTrackedReport = join(overlayBase, 'hidden-tracked-files')
+  writeFileSync(
+    trackedManifest,
+    [...trackedBeforeRun].map((file) => `${file}\n`).join(''),
+    'utf8'
+  )
+  const networkProxySocket = join(overlayBase, 'network-proxy.sock')
+  const networkProxyScript = join(overlayBase, 'network-proxy.js')
+  if (options.networkProxy) {
+    writeFileSync(
+      networkProxyScript,
+      `const net = require('node:net')
+const socketPath = process.argv[2]
+const targetPort = Number(process.argv[3])
+const server = net.createServer((client) => {
+  const upstream = net.connect(targetPort, '127.0.0.1')
+  client.on('error', () => upstream.destroy())
+  upstream.on('error', () => client.destroy())
+  client.pipe(upstream)
+  upstream.pipe(client)
+})
+server.on('error', () => process.exit(1))
+server.listen(socketPath)
+`,
+      { encoding: 'utf8', mode: 0o600 }
+    )
+  }
 
   const script = `
 set -eu
@@ -276,6 +361,11 @@ if [ -d "$MONSTER_SANDBOX_CARGO/registry" ]; then
   mount --bind "$MONSTER_SANDBOX_CARGO/registry" "$ROOT/media/registry"
   mount -o remount,bind,ro "$ROOT/media/registry"
 fi
+mkdir -p "$ROOT/media/git"
+if [ -d "$MONSTER_SANDBOX_CARGO/git" ]; then
+  mount --bind "$MONSTER_SANDBOX_CARGO/git" "$ROOT/media/git"
+  mount -o remount,bind,ro "$ROOT/media/git"
+fi
 if [ -d "$MONSTER_SANDBOX_RUSTUP" ]; then
   mount --bind "$MONSTER_SANDBOX_RUSTUP" "$ROOT/srv"
   mount -o remount,bind,ro "$ROOT/srv"
@@ -298,7 +388,27 @@ mount -t proc proc "$ROOT/proc"
 mount -t tmpfs tmpfs "$ROOT/var/tmp"
 mount -t tmpfs tmpfs "$ROOT/opt"
 unset MONSTER_SANDBOX_ROOT MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_RUSTBIN MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN MONSTER_SANDBOX_DEPUPPER MONSTER_SANDBOX_DEPWORK
-exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; PATH=/tmp/node_modules/.bin:/mnt/bin:/media/bin:/run/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; exec "$@"' monster-sandbox "$@"
+proxy_pid=""
+if [ -n "$MONSTER_SANDBOX_PROXY_SCRIPT" ]; then
+  /usr/sbin/ip link set lo up 2>/dev/null || true
+  "$MONSTER_SANDBOX_NODE_BIN" "$MONSTER_SANDBOX_PROXY_SCRIPT" "$MONSTER_SANDBOX_PROXY_SOCKET" "$MONSTER_SANDBOX_PROXY_PORT" &
+  proxy_pid=$!
+fi
+set +e
+chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; PATH=/tmp/node_modules/.bin:/mnt/bin:/media/bin:/run/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; exec "$@"' monster-sandbox "$@"
+status=$?
+if [ -n "$proxy_pid" ]; then
+  kill "$proxy_pid" 2>/dev/null || true
+  wait "$proxy_pid" 2>/dev/null || true
+fi
+set -e
+while IFS= read -r file; do
+  [ -n "$file" ] || continue
+  if [ ! -e "$ROOT/tmp/$file" ]; then
+    printf '%s\n' "$file" >> "$MONSTER_SANDBOX_HIDDEN_TRACKED"
+  fi
+done < "$MONSTER_SANDBOX_TRACKED_MANIFEST"
+exit "$status"
 `
 
   const bunHome = join(home, '.bun')
@@ -351,6 +461,14 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
         MONSTER_SANDBOX_BUN: bunHome,
         MONSTER_SANDBOX_DEPUPPER: dependencyUpper,
         MONSTER_SANDBOX_DEPWORK: dependencyWork,
+        MONSTER_SANDBOX_TRACKED_MANIFEST: trackedManifest,
+        MONSTER_SANDBOX_HIDDEN_TRACKED: hiddenTrackedReport,
+        MONSTER_SANDBOX_NODE_BIN: process.execPath,
+        MONSTER_SANDBOX_PROXY_SCRIPT: options.networkProxy ? networkProxyScript : '',
+        MONSTER_SANDBOX_PROXY_SOCKET: networkProxySocket,
+        MONSTER_SANDBOX_PROXY_PORT: options.networkProxy
+          ? String(options.networkProxy.targetPort)
+          : '',
       },
     }
   )
@@ -371,18 +489,28 @@ exec chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'c
             .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
             .filter((path) => trackedBeforeRun.has(path))
         )
+        const hiddenTracked = existsSync(hiddenTrackedReport)
+          ? readFileSync(hiddenTrackedReport, 'utf8').split('\n').filter(Boolean)
+          : []
         sandboxTrackedChanges.push(
           ...overlayChangedPaths(overlayUpper)
             .map((path) => relative(overlayUpper, path).replaceAll('\\', '/'))
-            .filter((path) => trackedBeforeRun.has(path) || trackedPrefixes.has(path))
+            .filter((path) => trackedBeforeRun.has(path) || trackedPrefixes.has(path)),
+          ...hiddenTracked.filter((path) => trackedBeforeRun.has(path))
         )
       } catch (error) {
         sandboxInspection.error = error instanceof Error ? error.message : String(error)
       } finally {
+        await execa('chmod', ['-R', 'u+rwX', overlayBase], { reject: false })
         await execa('rm', ['-rf', overlayBase], { reject: false })
       }
     })
     .catch(() => {})
+  if (options.networkProxy) {
+    ;(
+      child as unknown as { sandboxNetworkProxySocket: string }
+    ).sandboxNetworkProxySocket = networkProxySocket
+  }
   return child
 }
 

@@ -175,10 +175,11 @@ export const runPipeline = async (
 
     const packedContext = await deps.packContext({
       workspace: reviewWorkspace,
-      lessonWorkspace: workspace,
+      ...(options.baseSha ? {} : { lessonWorkspace: workspace }),
       baseSha: options.baseSha,
       headSha: resolvedHeadSha,
       forceTwoDotDiff: options.forceTwoDotDiff,
+      reviewCapture: reviewWorktree.capture,
     })
     const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
     const runtime: PipelineRuntimeResult = { errors: [] }

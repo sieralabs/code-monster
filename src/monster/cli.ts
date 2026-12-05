@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { chmod, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { execa } from 'execa'
 import { runPipeline, type PipelineResult } from './pipeline.js'
 
@@ -269,6 +271,23 @@ const gitOutput = async (workspace: string, args: string[]): Promise<string> => 
   return stdout.trim()
 }
 
+const physicalPath = async (path: string): Promise<string> => {
+  const missing: string[] = []
+  let current = path
+  for (;;) {
+    try {
+      const resolved = await realpath(current)
+      return join(resolved, ...missing.reverse())
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      missing.unshift(basename(current))
+      const parent = dirname(current)
+      if (parent === current) return path
+      current = parent
+    }
+  }
+}
+
 const installPrePushHook = async (workspace: string, force: boolean): Promise<string> => {
   const configuredHooksPath = await execa(
     'git',
@@ -291,7 +310,9 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
   }
   if (configuredHooksPath.exitCode === 0 && !force) {
     const topLevel = await gitOutput(workspace, ['rev-parse', '--show-toplevel'])
-    const relativeHooksDir = relative(topLevel, hooksDir)
+    const physicalTopLevel = await physicalPath(topLevel)
+    const physicalHooksDir = await physicalPath(hooksDir)
+    const relativeHooksDir = relative(physicalTopLevel, physicalHooksDir)
     const outsideRepository =
       relativeHooksDir === '..' ||
       relativeHooksDir.startsWith(`..${sep}`) ||
@@ -339,8 +360,18 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     next = hookBlock
   }
 
-  await writeFile(hookPath, next, 'utf8')
-  await chmod(hookPath, 0o755)
+  const temporaryPath = join(hooksDir, `.pre-push.monster-${randomUUID()}`)
+  await writeFile(temporaryPath, next, {
+    encoding: 'utf8',
+    mode: 0o755,
+    flag: 'wx',
+  })
+  try {
+    await rename(temporaryPath, hookPath)
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => {})
+    throw error
+  }
   return hookPath
 }
 
@@ -376,6 +407,12 @@ export const main = async (argv = process.argv.slice(2)): Promise<number> => {
   }
 }
 
-void main().then((code) => {
-  process.exitCode = code
-})
+const isDirectEntrypoint =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+
+if (isDirectEntrypoint) {
+  void main().then((code) => {
+    process.exitCode = code
+  })
+}

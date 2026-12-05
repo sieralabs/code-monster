@@ -1,5 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -7,9 +14,22 @@ import { runFixer } from '../../../src/monster/agents/fixer'
 import { judgeFindings } from '../../../src/monster/agents/judge'
 import type { Finding } from '../../../src/monster/agents/schema'
 import type { GatekeeperResult } from '../../../src/monster/gatekeeper'
+const gitTestEnv = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GIT_INDEX_FILE: undefined,
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_PREFIX: undefined,
+})
 
 const git = (cwd: string, args: string[]): string =>
-  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+  execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: gitTestEnv(),
+  }).trim()
 
 const commitAll = (cwd: string, message: string): void => {
   git(cwd, ['add', '-A'])
@@ -92,6 +112,35 @@ describe('runFixer', () => {
     expect(result.results[0].status).toBe('verified')
     expect(readFileSync(join(workspace, 'src/index.ts'), 'utf8')).toContain('bug')
     expect(readFileSync(patchPath, 'utf8')).toContain("+export const value = 'fixed'")
+  })
+
+  it('stages candidate bytes without executing repository clean filters', async () => {
+    const workspace = initRepo()
+    writeFileSync(join(workspace, '.gitattributes'), 'src/index.ts filter=poison\n')
+    commitAll(workspace, 'add filter attributes')
+    const marker = join(workspace, 'filter-executed')
+    const script = join(workspace, '.poison-filter.sh')
+    writeFileSync(
+      script,
+      `#!/bin/sh
+cat
+printf executed > '${workspace}/filter-executed'
+`
+    )
+    chmodSync(script, 0o755)
+    git(workspace, ['config', 'filter.poison.clean', script])
+
+    const result = await runFixer({
+      workspace,
+      findings: [finding()],
+      patchPath: join(workspace, 'monster.patch'),
+      interactive: false,
+      generatePatch: async () => ({ patch: unifiedPatch }),
+      verifyFix: passingVerification,
+    })
+
+    expect(result.verifiedCount).toBe(1)
+    expect(existsSync(marker)).toBe(false)
   })
 
   it('stops after the initial attempt plus two retries', async () => {

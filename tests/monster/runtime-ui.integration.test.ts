@@ -60,7 +60,7 @@ sandboxDescribe('runRuntimeUIAudit integration', () => {
       })
 
       expect(bundle.passed).toBe(true)
-      expect(bundle.devServer?.url).toBe('http://localhost:31099')
+      expect(bundle.devServer?.url).toBe('http://127.0.0.1:31099')
       expect(bundle.screenshots).toHaveLength(2)
       for (const screenshot of bundle.screenshots) {
         expect(existsSync(screenshot.path)).toBe(true)
