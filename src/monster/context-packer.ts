@@ -135,6 +135,27 @@ const gitStdout = async (workspace: string, args: string[]): Promise<string> => 
 const resolveCommit = async (workspace: string, ref: string): Promise<string> =>
   gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{commit}`])
 
+const resolveBaseObject = async (
+  workspace: string,
+  ref: string
+): Promise<{ object: string; isCommit: boolean }> => {
+  try {
+    return {
+      object: await gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{commit}`]),
+      isCommit: true,
+    }
+  } catch (commitError) {
+    try {
+      return {
+        object: await gitStdout(workspace, ['rev-parse', '--verify', `${ref}^{tree}`]),
+        isCommit: false,
+      }
+    } catch {
+      throw commitError
+    }
+  }
+}
+
 /** Capture immutable tree/commit IDs once so the diff and scans describe the same review. */
 export const captureReviewState = async (
   options: Pick<ContextPackOptions, 'workspace' | 'baseSha' | 'headSha'>
@@ -142,10 +163,11 @@ export const captureReviewState = async (
   if (options.baseSha && options.headSha) {
     const baseInput = assertSafeRef(options.baseSha, 'baseSha')
     const headInput = assertSafeRef(options.headSha, 'headSha')
-    const [base, head] = await Promise.all([
-      resolveCommit(options.workspace, baseInput),
+    const [baseResolution, head] = await Promise.all([
+      resolveBaseObject(options.workspace, baseInput),
       resolveCommit(options.workspace, headInput),
     ])
+    const base = baseResolution.object
     return {
       diffBase: base,
       diffHead: head,
@@ -154,7 +176,7 @@ export const captureReviewState = async (
         '--verify',
         `${head}^{tree}`,
       ]),
-      useThreeDotDiff: true,
+      useThreeDotDiff: baseResolution.isCommit,
     }
   }
   if (options.baseSha || options.headSha) {

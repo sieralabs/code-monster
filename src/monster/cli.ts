@@ -234,10 +234,7 @@ do
         base=$(git merge-base "$local_sha" "$1/master" 2>/dev/null)
       fi
       if [ -z "$base" ]; then
-        empty_tree=$(git hash-object -t tree /dev/null 2>/dev/null)
-        if [ -n "$empty_tree" ]; then
-          base=$(git commit-tree "$empty_tree" -m "code-monster review baseline" </dev/null 2>/dev/null)
-        fi
+        base=$(git hash-object -t tree -w /dev/null 2>/dev/null)
       fi
       if [ -z "$base" ]; then
         echo "code-monster: cannot establish review baseline" >&2
