@@ -448,6 +448,10 @@ const stripGitPrefix = (path: string): string =>
   unquoteGitPath(path).replace(/^[ab]\//, '')
 
 const splitGitHeaderPaths = (text: string): string[] => {
+  if (!text.startsWith('"')) {
+    const boundary = text.indexOf(' b/')
+    if (boundary > 0) return [text.slice(0, boundary), text.slice(boundary + 1)]
+  }
   const tokens: string[] = []
   let token = ''
   let quote: string | null = null
@@ -1522,6 +1526,32 @@ export const buildContextPrompt = (context: Omit<PackedContext, 'prompt'>): stri
   return sections.join('\n\n')
 }
 
+const truncateDiffByFile = (
+  rawDiff: string,
+  changedFiles: readonly DiffFileContext[],
+  maxDiffChars: number
+): string => {
+  if (maxDiffChars <= 0 || rawDiff.length <= maxDiffChars) return rawDiff
+  if (changedFiles.length === 0) return truncateText(rawDiff, maxDiffChars)
+
+  const orderedFiles = [...changedFiles].sort((left, right) => {
+    const leftDeleted = left.diff.includes('\n+++ /dev/null') ? 1 : 0
+    const rightDeleted = right.diff.includes('\n+++ /dev/null') ? 1 : 0
+    return leftDeleted - rightDeleted
+  })
+  const parts: string[] = []
+  let remaining = maxDiffChars
+  for (const [index, file] of orderedFiles.entries()) {
+    const slots = orderedFiles.length - index
+    const allocation = Math.max(1, Math.floor(remaining / slots))
+    const part = truncateText(file.diff, allocation)
+    parts.push(part)
+    remaining -= part.length
+    if (remaining <= 0) break
+  }
+  return `${parts.join('\n')}\n[truncated]`
+}
+
 /**
  * Build the Lane 2 context pack: wide diff, cross-file signatures, schema excerpts,
  * and `.ai-lessons.md` memory in one deterministic object.
@@ -1533,8 +1563,8 @@ export const packContext = async (
   const capture = await captureReviewState({ ...options, workspace })
   const rawDiff = await diffFromCapture(workspace, capture)
   const maxDiffChars = options.maxDiffChars ?? DEFAULT_MAX_DIFF_CHARS
-  const diff = truncateText(rawDiff, maxDiffChars)
   const changedFiles = parseDiffFileContexts(rawDiff)
+  const diff = truncateDiffByFile(rawDiff, changedFiles, maxDiffChars)
 
   const snapshotDirectory = await materializeReviewSnapshot(
     workspace,

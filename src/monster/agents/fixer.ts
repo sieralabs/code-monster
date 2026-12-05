@@ -686,8 +686,11 @@ const traditionalPatchPath = (line: string): string | undefined => {
 
 export const filesChangedByPatch = (patch: string): string[] => {
   const files: string[] = []
+  const lines = patch.split('\n')
   let inHunk = false
-  for (const line of patch.split('\n')) {
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
     if (line.startsWith('diff --git ')) {
       inHunk = false
       const tokens = diffGitTokens(line.slice('diff --git '.length))
@@ -698,11 +701,22 @@ export const filesChangedByPatch = (patch: string): string[] => {
       inHunk = true
       continue
     }
+    if (line.startsWith('--- ') && lines[index + 1]?.startsWith('+++ ')) {
+      const oldPath = traditionalPatchPath(line)
+      const newPath = traditionalPatchPath(lines[index + 1])
+      if (oldPath && newPath && oldPath === newPath) {
+        inHunk = false
+        files.push(newPath)
+        index++
+        continue
+      }
+    }
     if (!inHunk && (line.startsWith('--- ') || line.startsWith('+++ '))) {
       const destination = traditionalPatchPath(line)
       if (destination) files.push(destination)
     }
   }
+
   return [
     ...new Set(
       files
@@ -1000,6 +1014,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
               const rollback = await gitResult(workspace, [
                 'apply',
                 '-R',
+                '--index',
                 '--whitespace=nowarn',
                 patchFile,
               ])
