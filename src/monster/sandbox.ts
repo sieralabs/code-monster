@@ -400,9 +400,16 @@ for device in null zero random urandom full; do
   touch "$ROOT/dev/$device"
   mount --bind "/dev/$device" "$ROOT/dev/$device"
 done
-mount -t proc proc "$ROOT/proc"
 mount -t tmpfs tmpfs "$ROOT/var/tmp"
 mount -t tmpfs tmpfs "$ROOT/opt"
+cat > "$ROOT/opt/sandbox-inner.sh" <<'EOF'
+#!/bin/sh
+cd /tmp || exit 1
+PATH=/tmp/node_modules/.bin:/mnt/bin:/media/bin:/run/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+exec "$@"
+EOF
+chmod 755 "$ROOT/opt/sandbox-inner.sh"
 unset MONSTER_SANDBOX_ROOT MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_RUSTBIN MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN MONSTER_SANDBOX_DEPUPPER MONSTER_SANDBOX_DEPWORK
 proxy_pid=""
 if [ -n "$MONSTER_SANDBOX_PROXY_SCRIPT" ]; then
@@ -411,7 +418,7 @@ if [ -n "$MONSTER_SANDBOX_PROXY_SCRIPT" ]; then
   proxy_pid=$!
 fi
 set +e
-chroot "$ROOT" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- -c 'cd /tmp; PATH=/tmp/node_modules/.bin:/mnt/bin:/media/bin:/run/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; exec "$@"' monster-sandbox "$@"
+/usr/bin/unshare -fp /bin/sh -c 'root=$1; shift; mount -t proc proc "$root/proc" && exec chroot "$root" /usr/sbin/capsh --drop=cap_sys_admin,cap_sys_chroot -- /opt/sandbox-inner.sh "$@"' monster-inner "$ROOT" "$@"
 status=$?
 if [ -n "$proxy_pid" ]; then
   kill "$proxy_pid" 2>/dev/null || true

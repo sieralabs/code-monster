@@ -145,6 +145,9 @@ export const runPipeline = async (
   options: PipelineOptions = {}
 ): Promise<PipelineResult> => {
   const workspace = resolve(options.workspace ?? process.cwd())
+  if ((options.baseSha && !options.headSha) || (!options.baseSha && options.headSha)) {
+    throw new Error('baseSha and headSha must be provided together')
+  }
   const deps = dependencies(options.deps)
   const resolvedHeadSha = options.headSha
     ? (

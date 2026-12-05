@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import {
   cp,
   lstat,
@@ -476,7 +476,7 @@ const hashWorktreeObject = async (
 /** Stage the candidate bytes directly as Git objects so attribute clean filters never execute. */
 const writeRawWorktreeTree = async (
   worktree: string,
-  additionalFiles: readonly string[] = []
+  mutableFiles: readonly string[] = []
 ): Promise<string> => {
   const tempDir = await mkdtemp(join(tmpdir(), 'monster-raw-index-'))
   const indexPath = join(tempDir, 'index')
@@ -503,15 +503,22 @@ const writeRawWorktreeTree = async (
     const cachedByPath = new Map(cachedEntries.map((entry) => [entry.path, entry]))
     for (const entry of cachedEntries) paths.add(entry.path)
     for (const path of untrackedOutput.split('\0').filter(Boolean)) paths.add(path)
-    for (const path of additionalFiles) {
-      if (existsSync(join(worktree, path))) paths.add(path)
-    }
+    const mutable = new Set(mutableFiles)
+    for (const path of mutableFiles) paths.add(path)
 
     for (const path of paths) {
       const cached = cachedByPath.get(path)
+      if (cached && !mutable.has(path)) {
+        entries.set(path, cached)
+        continue
+      }
       const absolute = resolveInside(worktree, path)
-      if (!existsSync(absolute)) continue
-      const stat = await lstat(absolute)
+      let stat: Awaited<ReturnType<typeof lstat>>
+      try {
+        stat = await lstat(absolute)
+      } catch {
+        continue
+      }
       if (cached?.mode === '160000') {
         if (stat.isDirectory()) entries.set(path, cached)
         continue
@@ -537,6 +544,52 @@ const writeRawWorktreeTree = async (
   } finally {
     await rm(tempDir, { recursive: true, force: true })
   }
+}
+
+const filesystemSnapshot = async (worktree: string): Promise<string> => {
+  const cachedOutput = await gitRawOrThrow(worktree, [
+    '-c',
+    'core.quotePath=false',
+    'ls-files',
+    '-z',
+    '--cached',
+  ])
+  const untrackedOutput = await gitRawOrThrow(worktree, [
+    '-c',
+    'core.quotePath=false',
+    'ls-files',
+    '-z',
+    '--others',
+    '--exclude-standard',
+  ])
+  const paths = [
+    ...new Set([
+      ...cachedOutput.split('\0').filter(Boolean),
+      ...untrackedOutput.split('\0').filter(Boolean),
+    ]),
+  ].sort()
+  const entries: string[] = []
+  for (const path of paths) {
+    try {
+      const stat = await lstat(resolveInside(worktree, path))
+      let digest: string
+      if (stat.isSymbolicLink()) {
+        digest = createHash('sha256')
+          .update(await readlink(join(worktree, path)))
+          .digest('hex')
+      } else if (stat.isFile()) {
+        digest = createHash('sha256')
+          .update(await readFile(join(worktree, path)))
+          .digest('hex')
+      } else {
+        continue
+      }
+      entries.push(`${path}\0${stat.mode}\0${digest}`)
+    } catch {
+      entries.push(`${path}\0missing`)
+    }
+  }
+  return entries.join('\n')
 }
 
 const resetWorktreeToBaseline = async (
@@ -702,7 +755,7 @@ const typeScriptTestCommand = (
       args: ['vitest', 'related', '--run', ...files],
     }
   }
-  if (testScript.includes('jest')) {
+  if (/(?:^|[&;|\s])(?:npx\s+)?jest(?:\s|$)/.test(testScript)) {
     return {
       command: executableName('npx'),
       args: ['jest', '--runInBand', '--findRelatedTests', ...files],
@@ -1089,10 +1142,16 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
   const pendingIgnoredFindings: Array<{ finding: Finding; reason: string }> = []
   let interactiveDecisionsFinished = false
 
+  const lessonWriteErrors: string[] = []
   const flushIgnoredFindings = async (): Promise<void> => {
     while (pendingIgnoredFindings.length > 0) {
       const ignored = pendingIgnoredFindings.shift()
-      if (ignored) await ignoreFinding(workspace, ignored.finding, ignored.reason)
+      if (!ignored) continue
+      try {
+        await ignoreFinding(workspace, ignored.finding, ignored.reason)
+      } catch (error) {
+        lessonWriteErrors.push(errorMessage(error))
+      }
     }
   }
 
@@ -1179,15 +1238,13 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
             ])
             await gitOrThrowWithoutFilters(prepared.path, ['apply', candidatePath])
             const changedFiles = filesChangedByPatch(patch)
-            const additionalStagedFiles = changedFiles.filter((file) =>
-              existsSync(join(prepared!.path, file))
-            )
             const patchCandidateTree = await writeRawWorktreeTree(
               prepared.path,
-              additionalStagedFiles
+              changedFiles
             )
             await gitOrThrow(prepared.path, ['read-tree', patchCandidateTree])
 
+            const preVerificationSnapshot = await filesystemSnapshot(prepared.path)
             const verification = await verifyFix({
               cwd: prepared.path,
               finding,
@@ -1197,11 +1254,8 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
             })
             attempt.verification = verification
 
-            const postVerificationTree = await writeRawWorktreeTree(
-              prepared.path,
-              additionalStagedFiles
-            )
-            if (postVerificationTree !== patchCandidateTree) {
+            const postVerificationSnapshot = await filesystemSnapshot(prepared.path)
+            if (postVerificationSnapshot !== preVerificationSnapshot) {
               attempt.error = 'verification modified the candidate tree'
               attempt.verified = false
               attempts.push(attempt)
@@ -1358,6 +1412,11 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
 
     if (critical.length > 0) {
       await writePatchArtifact(patchPath, verifiedPatches)
+    }
+    if (lessonWriteErrors.length > 0) {
+      throw new Error(
+        `Failed to save ignored finding lessons: ${lessonWriteErrors.join('; ')}`
+      )
     }
   } finally {
     if (!interactiveDecisionsFinished) await flushIgnoredFindings().catch(() => {})

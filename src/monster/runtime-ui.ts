@@ -214,7 +214,10 @@ export const waitForServer = async (
   while (Date.now() < deadline) {
     if (shouldAbort?.()) return false
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(1_000) })
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(1_000),
+        redirect: 'manual',
+      })
       await response.body?.cancel()
       return true
     } catch {

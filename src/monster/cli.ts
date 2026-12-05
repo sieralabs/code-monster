@@ -278,7 +278,7 @@ const physicalPath = async (path: string): Promise<string> => {
   for (;;) {
     try {
       const resolved = await realpath(current)
-      return join(resolved, ...missing.reverse())
+      return join(resolved, ...missing)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       missing.unshift(basename(current))
@@ -368,6 +368,7 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     flag: 'wx',
   })
   try {
+    await chmod(temporaryPath, 0o755)
     await rename(temporaryPath, hookPath)
   } catch (error) {
     await rm(temporaryPath, { force: true }).catch(() => {})
