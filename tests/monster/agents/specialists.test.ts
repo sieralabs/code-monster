@@ -76,7 +76,18 @@ describe('formatPackedContext', () => {
           text: '{"token":"embedded-json-secret\\"escaped-suffix"}',
         },
       ],
-      pageErrors: [],
+      pageErrors: [
+        {
+          route: '/',
+          viewport: 'desktop',
+          message: ['password="multiline-secret\\', 'still-secret"'].join('\n'),
+        },
+        {
+          route: '/',
+          viewport: 'desktop',
+          message: 'password="unterminated-secret-hunter2',
+        },
+      ],
       networkErrors: [
         {
           route: '/',
@@ -108,6 +119,9 @@ describe('formatPackedContext', () => {
     expect(formatted).not.toContain('embedded-json-secret')
     expect(formatted).not.toContain('escaped-suffix')
     expect(formatted).not.toContain('embedded-url-secret')
+    expect(formatted).not.toContain('multiline-secret')
+    expect(formatted).not.toContain('still-secret')
+    expect(formatted).not.toContain('unterminated-secret-hunter2')
     expect(formatted).not.toContain('embedded raw stdout secret')
     expect(formatted).not.toContain('embedded raw stderr secret')
     expect(formatted).toContain('[redacted]')

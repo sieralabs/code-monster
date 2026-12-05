@@ -341,7 +341,7 @@ const sanitizeAuditText = (text: string): string => {
     )
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
     .replace(
-      /(["']?(?:token|password|passwd|secret|api[-_]?key|authorization|cookie|credential|session)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,}"']+)/gi,
+      /(["']?(?:token|password|passwd|secret|api[-_]?key|authorization|cookie|credential|session)["']?\s*[:=]\s*)(?:"(?:\\[\s\S]?|[^"\\])*(?:"|$)|'(?:\\[\s\S]?|[^'\\])*(?:'|$)|[^\s,}"']+)/gi,
       '$1[redacted]'
     )
     .replace(/\b(?:sk|xox[baprs]|ghp|github_pat|eyJ)[A-Za-z0-9._-]{8,}\b/g, '[redacted]')
