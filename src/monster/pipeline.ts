@@ -122,7 +122,18 @@ const dependencies = (
 
 const trustedLessonMemory = async (workspace: string) => {
   const gitCommonDir = (
-    await execa('git', ['-C', workspace, 'rev-parse', '--git-common-dir'])
+    await execa('git', ['-C', workspace, 'rev-parse', '--git-common-dir'], {
+      env: {
+        GIT_CONFIG_COUNT: undefined,
+        GIT_INDEX_FILE: undefined,
+        GIT_DIR: undefined,
+        GIT_WORK_TREE: undefined,
+        GIT_COMMON_DIR: undefined,
+        GIT_OBJECT_DIRECTORY: undefined,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+        GIT_PREFIX: undefined,
+      },
+    })
   ).stdout.trim()
   return readLessons(resolve(workspace, gitCommonDir), 'monster-lessons.md')
 }
