@@ -307,11 +307,11 @@ const imageInputKey = (input: UIVisionImage): string => {
     return imagePathKey(input)
   }
 
-  if (input.path) return imagePathKey(input.path)
+  if (typeof input.data === 'string') return `data:${digest(input.data)}`
+  if (input.data) return `data-bytes:${digest(input.data)}`
+  if (input.base64) return `data:${digest(input.base64)}`
   if (input.url) return `url:${input.url}`
-  const data = input.data ?? input.base64
-  if (typeof data === 'string') return `data:${digest(data)}`
-  if (data) return `data-bytes:${digest(data)}`
+  if (input.path) return imagePathKey(input.path)
   return JSON.stringify(input)
 }
 
@@ -344,6 +344,44 @@ const uiImageParts = (
   return parts
 }
 
+const SENSITIVE_FIELD_PATTERN =
+  /(password|passwd|secret|token|api[-_]?key|authorization|cookie|credential|session)/i
+
+const sanitizeAuditText = (text: string): string => {
+  const redacted = text
+    .replace(
+      /([?&][^=\s&]*(?:token|key|secret|password|signature|auth|session)[^=\s&]*=)[^&\s]+/gi,
+      '$1[redacted]'
+    )
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/\b(?:sk|xox[baprs]|ghp|github_pat|eyJ)[A-Za-z0-9._-]{8,}\b/g, '[redacted]')
+
+  return redacted.length > 1000 ? `${redacted.slice(0, 1000)}...[truncated]` : redacted
+}
+
+const sanitizeAuditValue = (value: unknown, key = ''): unknown => {
+  if (key === 'stdoutTail' || key === 'stderrTail') return '[omitted]'
+  if (SENSITIVE_FIELD_PATTERN.test(key)) return '[redacted]'
+  if (typeof value === 'string') return sanitizeAuditText(value)
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((entry) => sanitizeAuditValue(entry))
+  }
+  if (isRecord(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([entryKey, entryValue]) => [
+        entryKey,
+        sanitizeAuditValue(entryValue, entryKey),
+      ])
+    )
+  }
+
+  return value
+}
+
+const sanitizeUIAudit = (uiAudit: UIAuditBundle): unknown => {
+  return sanitizeAuditValue(uiAudit)
+}
+
 const specialistInstructions: Record<SpecialistKind, string> = {
   rust: [
     'You are the Rust Specialist.',
@@ -370,7 +408,7 @@ const buildPrompt = (
   const packed = formatPackedContext(context)
   const auditEvidence =
     kind === 'ui-vision' && uiAudit
-      ? `\n\nUI audit evidence:\n\`\`\`json\n${JSON.stringify(uiAudit, null, 2)}\n\`\`\``
+      ? `\n\nUI audit evidence:\n\`\`\`json\n${JSON.stringify(sanitizeUIAudit(uiAudit), null, 2)}\n\`\`\``
       : ''
 
   return `${specialistInstructions[kind]}

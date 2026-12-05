@@ -180,6 +180,16 @@ describe('judgeFindings', () => {
     expect(result.suppressed.map((entry) => entry.reason)).not.toContain('duplicate')
   })
 
+  it('deduplicates equivalent access and dereference wording', () => {
+    const result = judgeFindings([
+      finding({ message: 'Null user access crashes profile rendering' }),
+      finding({ message: 'Null user dereference crashes profile rendering' }),
+    ])
+
+    expect(result.reportable).toHaveLength(1)
+    expect(result.suppressed.map((entry) => entry.reason)).toContain('duplicate')
+  })
+
   it('reflects a failed gatekeeper result without inventing findings', () => {
     const result = judgeFindings([finding()], {
       gatekeeper: {

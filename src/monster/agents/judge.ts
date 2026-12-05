@@ -253,9 +253,24 @@ const GENERIC_FINDING_TOKENS = new Set([
   'while',
 ])
 
+const DEFECT_TOKEN_SYNONYMS = new Map([
+  ['access', 'reference'],
+  ['accessing', 'reference'],
+  ['dereference', 'reference'],
+  ['dereferencing', 'reference'],
+])
+
+const canonicalDefectText = (text: string): string => {
+  return [...tokenSet(text)]
+    .map((token) => DEFECT_TOKEN_SYNONYMS.get(token) ?? token)
+    .join(' ')
+}
+
 const defectTokens = (text: string): Set<string> => {
   return new Set(
-    [...tokenSet(text)].filter((token) => !GENERIC_FINDING_TOKENS.has(token))
+    [...tokenSet(text)]
+      .filter((token) => !GENERIC_FINDING_TOKENS.has(token))
+      .map((token) => DEFECT_TOKEN_SYNONYMS.get(token) ?? token)
   )
 }
 
@@ -297,7 +312,12 @@ const duplicateIndex = (findings: Finding[], candidate: Finding): number => {
     }
     if (hasConflictingDefectTokens(existing.message, candidate.message)) return false
 
-    return overlapSimilarity(existing.message, candidate.message) >= 0.75
+    return (
+      overlapSimilarity(
+        canonicalDefectText(existing.message),
+        canonicalDefectText(candidate.message)
+      ) >= 0.75
+    )
   })
 }
 

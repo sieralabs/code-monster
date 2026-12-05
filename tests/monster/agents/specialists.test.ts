@@ -211,6 +211,72 @@ describe('specialist agents', () => {
     expect(content.filter((part) => part.type === 'image')).toHaveLength(2)
   })
 
+  it('uses data before an unreadable path when both are provided', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'monster-ui-precedence-'))
+    const screenshotPath = join(directory, 'desktop.png')
+    writeFileSync(screenshotPath, Buffer.from('png-image'))
+    chmodSync(screenshotPath, 0)
+    mockGenerateObject.mockResolvedValue(objectResult([]) as never)
+
+    const result = await runUIVisionSpecialist('packed context', {
+      uiImages: [{ path: screenshotPath, data: 'image-data' }],
+    })
+
+    expect(result.error).toBeUndefined()
+    expect(mockGenerateObject).toHaveBeenCalledOnce()
+    const content = mockGenerateObject.mock.calls[0][0].messages?.[0].content
+    expect(content.filter((part) => part.type === 'image')).toHaveLength(1)
+  })
+
+  it('omits server output tails and redacts sensitive audit evidence', async () => {
+    const uiAudit: UIAuditBundle = {
+      passed: false,
+      baseUrl: 'http://localhost:3099',
+      routes: ['/'],
+      outputDir: '/tmp/audit',
+      screenshots: [],
+      consoleErrors: [
+        {
+          route: '/',
+          viewport: 'desktop',
+          text: 'Authorization: Bearer test-secret-token',
+        },
+      ],
+      pageErrors: [],
+      networkErrors: [
+        {
+          route: '/',
+          viewport: 'desktop',
+          type: 'http-error',
+          url: 'https://example.test/api?token=url-secret-token&ok=1',
+          method: 'GET',
+          resourceType: 'fetch',
+          status: 500,
+        },
+      ],
+      devServer: {
+        command: 'npm',
+        args: ['run', 'dev'],
+        port: 3099,
+        url: 'http://localhost:3099',
+        stdoutTail: 'raw stdout secret',
+        stderrTail: 'raw stderr secret',
+      },
+      durationMs: 25,
+    }
+    mockGenerateObject.mockResolvedValue(objectResult([]) as never)
+
+    await runUIVisionSpecialist('packed context', { uiAudit })
+
+    const prompt = mockGenerateObject.mock.calls[0][0].prompt
+    expect(prompt).not.toContain('test-secret-token')
+    expect(prompt).not.toContain('url-secret-token')
+    expect(prompt).not.toContain('raw stdout secret')
+    expect(prompt).not.toContain('raw stderr secret')
+    expect(prompt).toContain('token=[redacted]')
+    expect(prompt).toContain('[omitted]')
+  })
+
   it('isolates image preparation failures in the UI specialist result', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'monster-ui-unreadable-'))
     const screenshotPath = join(directory, 'desktop.png')
