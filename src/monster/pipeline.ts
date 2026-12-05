@@ -271,6 +271,7 @@ ${JSON.stringify(runtimeEvidence, null, 2)}
             findings: judge.autoFixable,
             packedContext: specialistContext,
             headSha: options.headSha,
+            reviewTree: reviewWorktree.baselineTree,
             changedFiles,
             interactive: options.interactive,
           })

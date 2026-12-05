@@ -201,7 +201,7 @@ const isSuppressionLesson = (lesson: string): boolean => {
 const findingFingerprint = (finding: Finding): string =>
   createHash('sha256')
     .update(
-      `${finding.file.replaceAll('\\', '/')}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+      `${finding.file.replaceAll('\\', '/')}\0${finding.line}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
     )
     .digest('hex')
     .slice(0, 16)
@@ -226,12 +226,16 @@ const matchesLesson = (finding: Finding, lesson: string): boolean => {
   if (tags.includes('ignored-finding')) {
     const fileTag = tags.find((tag) => tag.startsWith('file:'))?.slice(5)
     const fingerprintTag = tags.find((tag) => tag.startsWith('fingerprint:'))?.slice(12)
-    return (
-      fileTag !== undefined &&
-      decodeURIComponent(fileTag) === normalizePath(finding.file) &&
-      fingerprintTag === findingFingerprint(finding) &&
-      normalizedLesson.startsWith(normalizedFinding)
-    )
+    try {
+      return (
+        fileTag !== undefined &&
+        decodeURIComponent(fileTag) === normalizePath(finding.file) &&
+        fingerprintTag === findingFingerprint(finding) &&
+        normalizedLesson.startsWith(normalizedFinding)
+      )
+    } catch {
+      return false
+    }
   }
 
   return (

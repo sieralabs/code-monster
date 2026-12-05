@@ -102,6 +102,7 @@ export interface FixerOptions {
   findings: readonly Finding[]
   packedContext?: PackedContextInput
   headSha?: string
+  reviewTree?: string
   changedFiles?: readonly string[]
   patchPath?: string
   maxRetries?: number
@@ -159,6 +160,15 @@ const gitResult = async (cwd: string, args: string[]) =>
     reject: false,
     timeout: 30_000,
     maxBuffer: 32 * 1024 * 1024,
+    env: {
+      GIT_INDEX_FILE: undefined,
+      GIT_DIR: undefined,
+      GIT_WORK_TREE: undefined,
+      GIT_COMMON_DIR: undefined,
+      GIT_OBJECT_DIRECTORY: undefined,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+      GIT_PREFIX: undefined,
+    },
   })
 
 const gitRawOrThrow = async (cwd: string, args: string[]): Promise<string> => {
@@ -218,6 +228,7 @@ const copyDependencyDirectory = async (
 export const prepareFixWorktree = async (options: {
   workspace: string
   headSha?: string
+  reviewTree?: string
   linkDependencies?: boolean
   copyDependencies?: boolean
 }): Promise<PreparedFixWorktree> => {
@@ -226,23 +237,32 @@ export const prepareFixWorktree = async (options: {
   const worktree = join(parent, 'repo')
 
   try {
-    const reviewTree = options.headSha
-      ? await gitOrThrow(workspace, [
-          'rev-parse',
-          '--verify',
-          `${options.headSha}^{tree}`,
-        ])
-      : (await captureReviewState({ workspace })).scanTree
+    const reviewTree =
+      options.reviewTree ??
+      (options.headSha
+        ? await gitOrThrow(workspace, [
+            'rev-parse',
+            '--verify',
+            `${options.headSha}^{tree}`,
+          ])
+        : (await captureReviewState({ workspace })).scanTree)
 
     let checkoutRevision = options.headSha ?? 'HEAD'
     if (!options.headSha) {
       const head = await gitResult(workspace, ['rev-parse', '--verify', 'HEAD^{commit}'])
       if (head.failed) {
+        const emptyTree = await gitOrThrow(workspace, [
+          'hash-object',
+          '-t',
+          'tree',
+          '-w',
+          '/dev/null',
+        ])
         checkoutRevision = await gitOrThrow(workspace, [
           'commit-tree',
-          reviewTree,
+          emptyTree,
           '-m',
-          'code-monster staged review snapshot',
+          'code-monster empty review baseline',
         ])
       }
     }
@@ -471,7 +491,7 @@ const runRelatedTests = async (
       /(^|\/)Cargo\.(toml|lock)$/.test(file.replaceAll('\\', '/'))
   )
   const typeScriptFiles = files.filter((file) =>
-    ['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts'].includes(extname(file))
+    ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'].includes(extname(file))
   )
   const results: RelatedTestResult[] = []
 
@@ -611,11 +631,42 @@ const writePatchArtifact = async (
 }
 
 const decodeGitQuotedPath = (path: string): string => {
-  try {
-    return JSON.parse(`"${path}"`) as string
-  } catch {
-    return path.replaceAll('\\"', '"').replaceAll('\\\\', '\\')
+  const bytes: number[] = []
+  const simpleEscapes: Record<string, number> = {
+    a: 7,
+    b: 8,
+    f: 12,
+    n: 10,
+    r: 13,
+    t: 9,
+    v: 11,
+    '\\': 92,
+    '"': 34,
   }
+  for (let index = 0; index < path.length; index++) {
+    const character = path[index]
+    if (character !== '\\') {
+      bytes.push(...Buffer.from(character, 'utf8'))
+      continue
+    }
+    const next = path[index + 1]
+    if (next && /^[0-7]$/.test(next)) {
+      const octal = path.slice(index + 1, index + 4)
+      if (/^[0-7]{3}$/.test(octal)) {
+        bytes.push(Number.parseInt(octal, 8))
+        index += 3
+        continue
+      }
+    }
+    if (next !== undefined && next in simpleEscapes) {
+      bytes.push(simpleEscapes[next])
+      index += 1
+    } else if (next !== undefined) {
+      bytes.push(...Buffer.from(next, 'utf8'))
+      index += 1
+    }
+  }
+  return Buffer.from(bytes).toString('utf8')
 }
 
 const diffGitTokens = (line: string): string[] =>
@@ -638,11 +689,10 @@ export const filesChangedByPatch = (patch: string): string[] => {
   for (const line of patch.split('\n')) {
     if (line.startsWith('diff --git ')) {
       const tokens = diffGitTokens(line.slice('diff --git '.length))
-      const destination = tokens[1]
-      if (destination) files.push(destination)
+      files.push(...tokens.slice(0, 2).filter((token): token is string => Boolean(token)))
       continue
     }
-    if (line.startsWith('+++ ')) {
+    if (line.startsWith('--- ') || line.startsWith('+++ ')) {
       const destination = traditionalPatchPath(line)
       if (destination) files.push(destination)
     }
@@ -697,7 +747,7 @@ const applyPatchToWorkspace = async (
 export const findingFingerprint = (finding: Finding): string =>
   createHash('sha256')
     .update(
-      `${finding.file.replaceAll('\\', '/')}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
+      `${finding.file.replaceAll('\\', '/')}\0${finding.line}\0${finding.message.trim().replace(/\s+/g, ' ').toLowerCase()}`
     )
     .digest('hex')
     .slice(0, 16)
@@ -749,9 +799,18 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
   let prepared: PreparedFixWorktree | undefined
   try {
     if (critical.length > 0) {
+      if (options.reviewTree && !options.headSha) {
+        const currentReviewTree = (await captureReviewState({ workspace })).scanTree
+        if (currentReviewTree !== options.reviewTree) {
+          throw new Error(
+            'Reviewed index changed before the fix stage; refusing to fix stale findings'
+          )
+        }
+      }
       prepared = await prepareFixWorktree({
         workspace,
         headSha: options.headSha,
+        reviewTree: options.reviewTree,
         linkDependencies: false,
       })
     }
@@ -874,7 +933,7 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
         if (prepared && currentTree !== preFindingTree) {
           currentTree = preFindingTree
         }
-        await resetWorktreeToBaseline(prepared.path, currentTree).catch(() => {})
+        await resetWorktreeToBaseline(prepared.path, currentTree)
         continue
       }
 
@@ -890,17 +949,46 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
           explanation: verifiedExplanation,
         })
         if (decision === 'apply') {
+          let installed = false
           try {
-            await applyPatchToWorkspace(workspace, verifiedPatch, dirname(prepared.path))
-            const postApplyVerification = await verifyFix({
-              cwd: workspace,
-              finding,
-              timeoutMs: options.testTimeoutMs,
-              changedFiles: verifiedChangedFiles,
-              dependencyWorkspace: workspace,
-            })
-            status = 'applied'
-            if (!postApplyVerification.passed) {
+            const liveReviewTree = (await captureReviewState({ workspace })).scanTree
+            const unstaged = await gitResult(workspace, ['diff', '--quiet'])
+            if (liveReviewTree !== currentTree || unstaged.failed) {
+              applyError =
+                'live workspace no longer matches the verified baseline; patch not applied'
+            } else {
+              await applyPatchToWorkspace(
+                workspace,
+                verifiedPatch,
+                dirname(prepared.path)
+              )
+              installed = true
+              const postApplyVerification = await verifyFix({
+                cwd: workspace,
+                finding,
+                timeoutMs: options.testTimeoutMs,
+                changedFiles: verifiedChangedFiles,
+                dependencyWorkspace: workspace,
+              })
+              status = 'applied'
+              if (!postApplyVerification.passed) {
+                const patchFile = join(dirname(prepared.path), 'apply.patch')
+                const rollback = await gitResult(workspace, [
+                  'apply',
+                  '-R',
+                  '--whitespace=nowarn',
+                  patchFile,
+                ])
+                installed = rollback.failed
+                status = rollback.failed ? 'applied' : 'verified'
+                const rollbackNote = rollback.failed
+                  ? 'rollback failed; manual cleanup required'
+                  : 'patch rolled back'
+                applyError = `live workspace verification failed; ${rollbackNote}: ${postApplyVerification.failureSummary.join('; ')}`
+              }
+            }
+          } catch (error) {
+            if (installed) {
               const patchFile = join(dirname(prepared.path), 'apply.patch')
               const rollback = await gitResult(workspace, [
                 'apply',
@@ -909,13 +997,14 @@ export const runFixer = async (options: FixerOptions): Promise<FixerRunResult> =
                 patchFile,
               ])
               status = rollback.failed ? 'applied' : 'verified'
-              const rollbackNote = rollback.failed
-                ? 'rollback failed; manual cleanup required'
-                : 'patch rolled back'
-              applyError = `live workspace verification failed; ${rollbackNote}: ${postApplyVerification.failureSummary.join('; ')}`
+              applyError = `${errorMessage(error)}; ${
+                rollback.failed
+                  ? 'rollback failed; manual cleanup required'
+                  : 'patch rolled back'
+              }`
+            } else {
+              applyError = errorMessage(error)
             }
-          } catch (error) {
-            applyError = errorMessage(error)
           }
         } else {
           ignoreReason = await prompter.reason(finding)
