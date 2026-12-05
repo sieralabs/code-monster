@@ -1,0 +1,161 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { runFixer } from '../../../src/monster/agents/fixer'
+import { judgeFindings } from '../../../src/monster/agents/judge'
+import type { Finding } from '../../../src/monster/agents/schema'
+import type { GatekeeperResult } from '../../../src/monster/gatekeeper'
+
+const git = (cwd: string, args: string[]): string =>
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+
+const commitAll = (cwd: string, message: string): void => {
+  git(cwd, ['add', '-A'])
+  execFileSync(
+    'git',
+    [
+      '-C',
+      cwd,
+      '-c',
+      'user.name=Test User',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      message,
+    ],
+    { stdio: 'ignore' }
+  )
+}
+
+const initRepo = (): string => {
+  const directory = mkdtempSync(join(tmpdir(), 'monster-fixer-test-'))
+  git(directory, ['init'])
+  mkdirSync(join(directory, 'src'), { recursive: true })
+  writeFileSync(join(directory, 'src/index.ts'), "export const value = 'bug'\n")
+  commitAll(directory, 'initial')
+  return directory
+}
+
+const finding = (overrides: Partial<Finding> = {}): Finding => ({
+  severity: 9,
+  file: 'src/index.ts',
+  line: 1,
+  message: 'The exported value is intentionally wrong',
+  suggestion: "Change the value to 'fixed'",
+  ...overrides,
+})
+
+const gatekeeper = (): GatekeeperResult => ({
+  passed: true,
+  shouldInvokeLLM: true,
+  languages: [],
+  checks: [],
+  skippedChecks: [],
+  blockingReasons: [],
+  failureSummary: [],
+  durationMs: 1,
+})
+
+const passingVerification = async () => ({
+  passed: true,
+  gatekeeper: gatekeeper(),
+  tests: [],
+  failureSummary: [],
+})
+
+const unifiedPatch = `diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -1 +1 @@
+-export const value = 'bug'
++export const value = 'fixed'
+`
+
+describe('runFixer', () => {
+  it('verifies patches in a worktree without modifying the original workspace', async () => {
+    const workspace = initRepo()
+    const patchPath = join(workspace, 'monster.patch')
+
+    const result = await runFixer({
+      workspace,
+      findings: [finding()],
+      patchPath,
+      interactive: false,
+      generatePatch: async () => ({ patch: unifiedPatch }),
+      verifyFix: passingVerification,
+    })
+
+    expect(result.verifiedCount).toBe(1)
+    expect(result.results[0].status).toBe('verified')
+    expect(readFileSync(join(workspace, 'src/index.ts'), 'utf8')).toContain('bug')
+    expect(readFileSync(patchPath, 'utf8')).toContain("+export const value = 'fixed'")
+  })
+
+  it('stops after the initial attempt plus two retries', async () => {
+    const workspace = initRepo()
+    const generatePatch = vi.fn(async () => ({ patch: 'not a patch' }))
+
+    const result = await runFixer({
+      workspace,
+      findings: [finding()],
+      patchPath: join(workspace, 'monster.patch'),
+      interactive: false,
+      maxRetries: 2,
+      generatePatch,
+      verifyFix: passingVerification,
+    })
+
+    expect(generatePatch).toHaveBeenCalledTimes(3)
+    expect(result.failedCount).toBe(1)
+    expect(result.results[0].attempts).toHaveLength(3)
+    expect(readFileSync(join(workspace, 'src/index.ts'), 'utf8')).toContain('bug')
+  })
+
+  it('records ignore reasons in .ai-lessons.md', async () => {
+    const workspace = initRepo()
+
+    const result = await runFixer({
+      workspace,
+      findings: [finding()],
+      patchPath: join(workspace, 'monster.patch'),
+      interactive: true,
+      prompter: {
+        decide: async () => 'ignore',
+        reason: async () => 'safe calibration fixture',
+      },
+      generatePatch: async () => ({ patch: unifiedPatch }),
+      verifyFix: passingVerification,
+    })
+
+    expect(result.ignoredCount).toBe(1)
+    const lessonsPath = join(workspace, '.ai-lessons.md')
+    expect(existsSync(lessonsPath)).toBe(true)
+    expect(readFileSync(lessonsPath, 'utf8')).toContain('safe calibration fixture')
+    const judged = judgeFindings([finding()], { workspace })
+    expect(judged.reportable).toEqual([])
+    expect(judged.suppressed[0].reason).toBe('lesson-memory')
+  })
+
+  it('applies an accepted verified patch to the original workspace', async () => {
+    const workspace = initRepo()
+
+    const result = await runFixer({
+      workspace,
+      findings: [finding()],
+      patchPath: join(workspace, 'monster.patch'),
+      interactive: true,
+      prompter: {
+        decide: async () => 'apply',
+        reason: async () => '',
+      },
+      generatePatch: async () => ({ patch: unifiedPatch }),
+      verifyFix: passingVerification,
+    })
+
+    expect(result.appliedCount).toBe(1)
+    expect(readFileSync(join(workspace, 'src/index.ts'), 'utf8')).toContain('fixed')
+  })
+})

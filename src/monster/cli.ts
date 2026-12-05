@@ -1,0 +1,285 @@
+#!/usr/bin/env node
+
+import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { execa } from 'execa'
+import { runPipeline, type PipelineResult } from './pipeline'
+
+interface ParsedArgs {
+  command?: string
+  workspace: string
+  baseSha?: string
+  headSha?: string
+  json: boolean
+  fix: boolean
+  interactive: boolean
+  force: boolean
+  help: boolean
+}
+
+const usage = `Usage:
+  monster review [--workspace <path>] [--base <sha> --head <sha>] [--json] [--no-fix] [--no-interactive]
+  monster init [--workspace <path>] [--force]
+
+Commands:
+  review  Run the full review pipeline on a diff or the staged changes
+  init    Install the pre-push hook that blocks critical findings
+`
+
+const parseArgs = (argv: string[]): ParsedArgs => {
+  const firstIsHelp = argv[0] === '--help' || argv[0] === '-h'
+  const parsed: ParsedArgs = {
+    command: firstIsHelp ? undefined : argv[0],
+    workspace: process.cwd(),
+    json: false,
+    fix: true,
+    interactive: process.stdin.isTTY,
+    force: false,
+    help: firstIsHelp,
+  }
+
+  for (let index = 1; index < argv.length; index++) {
+    const arg = argv[index]
+    const value = (): string => {
+      const next = argv[++index]
+      if (!next) throw new Error(`Missing value for ${arg}`)
+      return next
+    }
+
+    switch (arg) {
+      case '--workspace':
+        parsed.workspace = resolve(value())
+        break
+      case '--base':
+        parsed.baseSha = value()
+        break
+      case '--head':
+        parsed.headSha = value()
+        break
+      case '--json':
+        parsed.json = true
+        break
+      case '--no-fix':
+        parsed.fix = false
+        break
+      case '--no-interactive':
+        parsed.interactive = false
+        break
+      case '--force':
+        parsed.force = true
+        break
+      case '--help':
+      case '-h':
+        parsed.help = true
+        break
+      default:
+        throw new Error(`Unknown option: ${arg}`)
+    }
+  }
+
+  if ((parsed.baseSha && !parsed.headSha) || (!parsed.baseSha && parsed.headSha)) {
+    throw new Error('--base and --head must be provided together')
+  }
+  return parsed
+}
+
+const summarizeResult = (result: PipelineResult) => ({
+  status: result.status,
+  gatekeeper: {
+    passed: result.gatekeeper.passed,
+    shouldInvokeLLM: result.gatekeeper.shouldInvokeLLM,
+    failureSummary: result.gatekeeper.failureSummary,
+    durationMs: result.gatekeeper.durationMs,
+  },
+  reportable: result.reportable,
+  critical: result.critical,
+  suppressed: result.judge?.suppressed.map((entry) => ({
+    finding: entry.finding,
+    reason: entry.reason,
+  })),
+  runtime: result.runtime
+    ? {
+        uiPassed: result.runtime.ui?.passed,
+        rustPassed: result.runtime.rust?.passed,
+        uiSkippedReason: result.runtime.uiSkippedReason,
+        rustSkippedReason: result.runtime.rustSkippedReason,
+        errors: result.runtime.errors,
+      }
+    : undefined,
+  fixer: result.fixer
+    ? {
+        patchPath: result.fixer.patchPath,
+        verifiedCount: result.fixer.verifiedCount,
+        appliedCount: result.fixer.appliedCount,
+        ignoredCount: result.fixer.ignoredCount,
+        failedCount: result.fixer.failedCount,
+        results: result.fixer.results.map((entry) => ({
+          file: entry.finding.file,
+          line: entry.finding.line,
+          severity: entry.finding.severity,
+          status: entry.status,
+          applyError: entry.applyError,
+        })),
+      }
+    : undefined,
+})
+
+const printHumanResult = (result: PipelineResult): void => {
+  console.log(`Code Monster review: ${result.status}`)
+  console.log(`Gatekeeper: ${result.gatekeeper.passed ? 'passed' : 'failed'}`)
+  for (const failure of result.gatekeeper.failureSummary) {
+    console.log(`  ${failure}`)
+  }
+
+  if (result.runtime) {
+    if (result.runtime.uiSkippedReason) {
+      console.log(`Runtime UI: skipped (${result.runtime.uiSkippedReason})`)
+    } else if (result.runtime.ui) {
+      console.log(`Runtime UI: ${result.runtime.ui.passed ? 'passed' : 'failed'}`)
+    }
+    if (result.runtime.rustSkippedReason) {
+      console.log(`Runtime Rust: skipped (${result.runtime.rustSkippedReason})`)
+    } else if (result.runtime.rust) {
+      console.log(`Runtime Rust: ${result.runtime.rust.passed ? 'passed' : 'failed'}`)
+    }
+    for (const error of result.runtime.errors) {
+      console.log(`${error.stage}: ${error.error}`)
+    }
+  }
+
+  if (result.reportable.length === 0) {
+    console.log('Findings: none')
+  } else {
+    console.log(`Findings: ${result.reportable.length}`)
+    for (const finding of result.reportable) {
+      console.log(
+        `  [${finding.severity}] ${finding.file}:${finding.line} ${finding.message}`
+      )
+      console.log(`    Fix: ${finding.suggestion}`)
+    }
+  }
+
+  if (result.judge) {
+    console.log(`Suppressed by Judge: ${result.judge.suppressed.length}`)
+  }
+  if (result.fixer) {
+    console.log(
+      `Fixer: ${result.fixer.verifiedCount} verified, ${result.fixer.appliedCount} applied, ${result.fixer.failedCount} failed`
+    )
+    console.log(`Patches: ${result.fixer.patchPath}`)
+  }
+}
+
+const runReview = async (args: ParsedArgs): Promise<number> => {
+  const result = await runPipeline({
+    workspace: args.workspace,
+    baseSha: args.baseSha,
+    headSha: args.headSha,
+    fix: args.fix,
+    interactive: args.interactive,
+  })
+
+  if (args.json) {
+    console.log(JSON.stringify(summarizeResult(result), null, 2))
+  } else {
+    printHumanResult(result)
+  }
+
+  return result.critical.length > 0 ? 1 : 0
+}
+
+const hookBlock = `#!/bin/sh
+# code-monster pre-push start
+while read local_ref local_sha remote_ref remote_sha
+do
+  case "$remote_sha" in
+    *[!0]*)
+      base="$remote_sha"
+      ;;
+    *)
+      base=$(git rev-parse "$local_sha^" 2>/dev/null) || continue
+      ;;
+  esac
+
+  if ! monster review --base "$base" --head "$local_sha" --no-fix --no-interactive; then
+    echo "code-monster: push blocked because critical findings exist" >&2
+    exit 1
+  fi
+done
+# code-monster pre-push end
+`
+
+const gitOutput = async (workspace: string, args: string[]): Promise<string> => {
+  const { stdout } = await execa('git', ['-C', workspace, ...args])
+  return stdout.trim()
+}
+
+const installPrePushHook = async (workspace: string, force: boolean): Promise<string> => {
+  const commonDirOutput = await gitOutput(workspace, ['rev-parse', '--git-common-dir'])
+  const commonDir = resolve(workspace, commonDirOutput)
+  const hooksDir = join(commonDir, 'hooks')
+  const hookPath = join(hooksDir, 'pre-push')
+  await mkdir(hooksDir, { recursive: true })
+
+  let existing = ''
+  try {
+    existing = await readFile(hookPath, 'utf8')
+  } catch {
+    existing = ''
+  }
+
+  const start = '# code-monster pre-push start'
+  const end = '# code-monster pre-push end'
+  let next: string
+  if (existing.includes(start) && existing.includes(end)) {
+    next = existing.replace(
+      /#!\/bin\/sh\n# code-monster pre-push start[\s\S]*?# code-monster pre-push end\n?/,
+      hookBlock
+    )
+  } else if (existing.trim()) {
+    if (!force && !existing.startsWith('#!/bin/sh')) {
+      throw new Error(
+        `Refusing to modify non-shell pre-push hook at ${hookPath}; use --force`
+      )
+    }
+    next = `${existing.endsWith('\n') ? existing : `${existing}\n`}\n${hookBlock}`
+  } else {
+    next = hookBlock
+  }
+
+  await writeFile(hookPath, next, 'utf8')
+  await chmod(hookPath, 0o755)
+  return hookPath
+}
+
+const runInit = async (args: ParsedArgs): Promise<number> => {
+  const hookPath = await installPrePushHook(args.workspace, args.force)
+  console.log(`Installed pre-push hook: ${hookPath}`)
+  return 0
+}
+
+export const main = async (argv = process.argv.slice(2)): Promise<number> => {
+  try {
+    const args = parseArgs(argv)
+    if (args.help || !args.command) {
+      console.log(usage)
+      return args.command ? 0 : 2
+    }
+
+    switch (args.command) {
+      case 'review':
+        return await runReview(args)
+      case 'init':
+        return await runInit(args)
+      default:
+        throw new Error(`Unknown command: ${args.command}`)
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    return 2
+  }
+}
+
+void main().then((code) => {
+  process.exitCode = code
+})

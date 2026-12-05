@@ -1,0 +1,255 @@
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { extname, join, resolve } from 'node:path'
+import { runFixer, type FixerRunResult } from './agents/fixer'
+import { judgeFindings, type JudgeResult } from './agents/judge'
+import type { Finding } from './agents/schema'
+import {
+  runSpecialists,
+  type SpecialistRunResult,
+  type UIAuditBundle,
+} from './agents/specialists'
+import { MONSTER_CONFIG } from './config'
+import { packContext, type PackedContext } from './context-packer'
+import { runGatekeeper, type GatekeeperResult } from './gatekeeper'
+import { runRustRuntime, type RustRuntimeResult } from './runtime-rust'
+import { runRuntimeUIAudit } from './runtime-ui'
+
+export interface PipelineRuntimeResult {
+  ui?: UIAuditBundle
+  rust?: RustRuntimeResult
+  uiSkippedReason?: string
+  rustSkippedReason?: string
+  errors: Array<{ stage: 'runtime-ui' | 'runtime-rust'; error: string }>
+}
+
+export interface PipelineResult {
+  status: 'completed' | 'gatekeeper-blocked'
+  workspace: string
+  gatekeeper: GatekeeperResult
+  packedContext?: PackedContext
+  runtime?: PipelineRuntimeResult
+  specialists?: SpecialistRunResult
+  judge?: JudgeResult
+  fixer?: FixerRunResult
+  findings: Finding[]
+  reportable: Finding[]
+  critical: Finding[]
+}
+
+export interface PipelineDependencies {
+  runGatekeeper: typeof runGatekeeper
+  packContext: typeof packContext
+  runRuntimeUIAudit: typeof runRuntimeUIAudit
+  runRustRuntime: typeof runRustRuntime
+  runSpecialists: typeof runSpecialists
+  judgeFindings: typeof judgeFindings
+  runFixer: typeof runFixer
+}
+
+export interface PipelineOptions {
+  workspace?: string
+  baseSha?: string
+  headSha?: string
+  fix?: boolean
+  interactive?: boolean
+  runtimeUI?: boolean
+  runtimeRust?: boolean
+  uiRoutes?: string[]
+  deps?: Partial<PipelineDependencies>
+}
+
+const UI_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.css',
+  '.scss',
+  '.sass',
+  '.html',
+  '.vue',
+  '.svelte',
+])
+
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
+
+const hasDevScript = async (workspace: string): Promise<boolean> => {
+  const packageJsonPath = join(workspace, 'package.json')
+  if (!existsSync(packageJsonPath)) return false
+  try {
+    const packageJson = JSON.parse(await readFile(packageJsonPath, 'utf8')) as {
+      scripts?: Record<string, string>
+    }
+    return Boolean(packageJson.scripts?.dev)
+  } catch {
+    return false
+  }
+}
+
+const shouldInspectUI = async (
+  workspace: string,
+  files: readonly string[]
+): Promise<{ run: boolean; reason?: string }> => {
+  if (!files.some((file) => UI_EXTENSIONS.has(extname(file)))) {
+    return { run: false, reason: 'No UI-affecting files changed' }
+  }
+  if (!(await hasDevScript(workspace))) {
+    return { run: false, reason: 'No package.json dev script found' }
+  }
+  return { run: true }
+}
+
+const dependencies = (
+  overrides: Partial<PipelineDependencies> = {}
+): PipelineDependencies => ({
+  runGatekeeper,
+  packContext,
+  runRuntimeUIAudit,
+  runRustRuntime,
+  runSpecialists,
+  judgeFindings,
+  runFixer,
+  ...overrides,
+})
+
+/**
+ * Run the Code Monster pipeline in its token-saving order: local gates first,
+ * then context, runtime evidence, parallel specialists, Judge, and the fixer.
+ */
+export const runPipeline = async (
+  options: PipelineOptions = {}
+): Promise<PipelineResult> => {
+  const workspace = resolve(options.workspace ?? process.cwd())
+  const deps = dependencies(options.deps)
+  const gatekeeper = await deps.runGatekeeper({ cwd: workspace })
+
+  if (!gatekeeper.shouldInvokeLLM) {
+    return {
+      status: 'gatekeeper-blocked',
+      workspace,
+      gatekeeper,
+      findings: [],
+      reportable: [],
+      critical: [],
+    }
+  }
+
+  const packedContext = await deps.packContext({
+    workspace,
+    baseSha: options.baseSha,
+    headSha: options.headSha,
+  })
+  const changedFiles = packedContext.changedFiles.map((file) => file.filePath)
+  const runtime: PipelineRuntimeResult = { errors: [] }
+
+  const rustFiles = changedFiles.filter((file) => extname(file) === '.rs')
+  const uiDecision =
+    options.runtimeUI === false
+      ? { run: false, reason: 'UI runtime inspection disabled' }
+      : await shouldInspectUI(workspace, changedFiles)
+  const runRust = options.runtimeRust !== false && rustFiles.length > 0
+  if (!uiDecision.run) runtime.uiSkippedReason = uiDecision.reason
+  if (!runRust) {
+    runtime.rustSkippedReason =
+      options.runtimeRust === false
+        ? 'Rust runtime inspection disabled'
+        : 'No Rust files changed'
+  }
+
+  const [uiResult, rustResult] = await Promise.all([
+    uiDecision.run
+      ? deps
+          .runRuntimeUIAudit({
+            cwd: workspace,
+            routes: options.uiRoutes ?? MONSTER_CONFIG.uiCheckRoutes,
+            port: MONSTER_CONFIG.devServerPort,
+          })
+          .then(
+            (bundle) => ({ bundle }),
+            (error: unknown) => ({ error: errorMessage(error) })
+          )
+      : Promise.resolve(null),
+    runRust
+      ? deps.runRustRuntime({ cwd: workspace, changedFiles: rustFiles }).then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error: errorMessage(error) })
+        )
+      : Promise.resolve(null),
+  ])
+
+  if (uiResult && 'bundle' in uiResult) runtime.ui = uiResult.bundle
+  if (uiResult && 'error' in uiResult) {
+    runtime.errors.push({ stage: 'runtime-ui', error: uiResult.error })
+  }
+  if (rustResult && 'result' in rustResult) runtime.rust = rustResult.result
+  if (rustResult && 'error' in rustResult) {
+    runtime.errors.push({ stage: 'runtime-rust', error: rustResult.error })
+  }
+
+  const runtimeEvidence = {
+    ui: runtime.ui
+      ? {
+          passed: runtime.ui.passed,
+          routes: runtime.ui.routes,
+          screenshotCount: runtime.ui.screenshots.length,
+          consoleErrorCount: runtime.ui.consoleErrors.length,
+          pageErrorCount: runtime.ui.pageErrors.length,
+          networkErrorCount: runtime.ui.networkErrors.length,
+        }
+      : { skipped: runtime.uiSkippedReason },
+    rust: runtime.rust
+      ? {
+          passed: runtime.rust.passed,
+          skipped: runtime.rust.skipped,
+          reason: runtime.rust.reason,
+          affectedModules: runtime.rust.affectedModules,
+          requiresFullRun: runtime.rust.requiresFullRun,
+          failureSummary: runtime.rust.failureSummary,
+        }
+      : { skipped: runtime.rustSkippedReason },
+    errors: runtime.errors,
+  }
+  const specialistContext = {
+    ...packedContext,
+    prompt: `${packedContext.prompt}\n\n## Runtime evidence\n\n\`\`\`json\n${JSON.stringify(runtimeEvidence, null, 2)}\n\`\`\``,
+    runtime,
+  }
+  const specialists = await deps.runSpecialists(specialistContext, {
+    uiAudit: runtime.ui,
+  })
+  const judge = deps.judgeFindings(specialists.findings, {
+    workspace,
+    packedContext: specialistContext,
+    gatekeeper,
+  })
+
+  const fixer =
+    options.fix !== false && judge.shouldAutoFix
+      ? await deps.runFixer({
+          workspace,
+          findings: judge.autoFixable,
+          packedContext: specialistContext,
+          headSha: options.headSha,
+          changedFiles,
+          interactive: options.interactive,
+        })
+      : undefined
+
+  return {
+    status: 'completed',
+    workspace,
+    gatekeeper,
+    packedContext,
+    runtime,
+    specialists,
+    judge,
+    fixer,
+    findings: specialists.findings,
+    reportable: judge.reportable,
+    critical: judge.reportable.filter(
+      (finding) => finding.severity >= MONSTER_CONFIG.minSeverityToAutoFix
+    ),
+  }
+}
