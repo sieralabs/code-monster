@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { execa, type ResultPromise } from 'execa'
 import { chromium } from 'playwright'
@@ -434,11 +435,8 @@ const formatConsoleLocation = (location: {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
-const createDefaultOutputDir = async (cwd: string): Promise<string> => {
-  const parent = join(cwd, '.monster')
-  await mkdir(parent, { recursive: true })
-  return mkdtemp(join(parent, 'ui-audit-'))
-}
+const createDefaultOutputDir = (): Promise<string> =>
+  mkdtemp(join(tmpdir(), 'monster-ui-audit-'))
 
 /** Inspect a running UI with Playwright and return a machine-readable audit bundle. */
 export const inspectUI = async (
@@ -446,10 +444,9 @@ export const inspectUI = async (
   options: InspectUIOptions = {}
 ): Promise<UIAuditBundle> => {
   const started = performance.now()
-  const cwd = resolve(options.cwd ?? process.cwd())
   const outputDir = options.outputDir
     ? resolve(options.outputDir)
-    : await createDefaultOutputDir(cwd)
+    : await createDefaultOutputDir()
   const routes = [
     ...new Set((options.routes ?? MONSTER_CONFIG.uiCheckRoutes).map(normalizeRoute)),
   ]

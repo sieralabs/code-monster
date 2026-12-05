@@ -165,7 +165,7 @@ describe('inspectUI', () => {
     })
 
     expect(first.outputDir).not.toBe(second.outputDir)
-    expect(first.outputDir).toContain(join(cwd, '.monster'))
-    expect(second.outputDir).toContain(join(cwd, '.monster'))
+    expect(first.outputDir).not.toContain(cwd)
+    expect(second.outputDir).not.toContain(cwd)
   })
 })
