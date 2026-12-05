@@ -9,16 +9,14 @@ export interface McpConnection {
 const formatConnectionError = (error: unknown, configuredUrl: string): string => {
   const message = error instanceof Error ? error.message : String(error)
   if (!/redirect not followed|redirectPolicy/i.test(message)) return message
-  let safeUrl = configuredUrl
+  let configuredOrigin = '[unparseable endpoint]'
   try {
     const url = new URL(configuredUrl)
-    url.search = ''
-    url.hash = ''
-    safeUrl = url.toString()
+    configuredOrigin = url.origin
   } catch {
-    // Keep the original value for malformed URLs; the SDK error remains useful.
+    // Do not expose an unparseable endpoint; the SDK error remains useful.
   }
-  return `${message}. The configured MCP endpoint ${safeUrl} redirected. MCP redirects are intentionally restricted for security; configure the server URL to its final HTTPS endpoint instead of relying on a cross-origin redirect.`
+  return `${message}. The configured MCP endpoint origin ${configuredOrigin} redirected. MCP redirects are intentionally restricted for security; configure the server URL to its final HTTPS endpoint instead of relying on a cross-origin redirect. Before changing the configuration, independently verify the destination origin and confirm the existing authentication headers are intended for it.`
 }
 
 /**
