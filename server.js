@@ -9,12 +9,12 @@ const html = `<!doctype html>
     <style>
       body { margin: 0; font-family: sans-serif; }
       main { padding: 1rem; }
-      .primary-button { box-sizing: border-box; width: 100%; max-width: 20rem; padding: 0.75rem 1rem; }
+      .primary-button { box-sizing: border-box; width: 600px; padding: 0.75rem 1rem; }
     </style>
   </head>
   <body>
     <main>
-      <button class="primary-button" type="button">Save profile</button>
+      <button class="primary-button w-[600px]" type="button">Save profile</button>
     </main>
   </body>
 </html>`
