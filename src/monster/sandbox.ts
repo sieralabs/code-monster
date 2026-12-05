@@ -97,7 +97,10 @@ let sandboxSupportProbe: boolean | undefined
 export const sandboxSupported = (): boolean => {
   if (process.platform !== 'linux' || !existsSync('/usr/bin/unshare')) return false
   sandboxSupportProbe ??=
-    spawnSync('/usr/bin/unshare', ['-Urm', 'true'], { stdio: 'ignore' }).status === 0
+    spawnSync('/usr/bin/unshare', ['-Urm', '/usr/bin/true'], {
+      stdio: 'ignore',
+      env: { PATH: '/usr/bin:/bin' },
+    }).status === 0
   return sandboxSupportProbe
 }
 

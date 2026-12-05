@@ -46,6 +46,7 @@ export interface PipelineDependencies {
   runSpecialists: typeof runSpecialists
   judgeFindings: typeof judgeFindings
   runFixer: typeof runFixer
+  sandboxSupported?: typeof sandboxSupported
 }
 
 export interface PipelineOptions {
@@ -167,7 +168,7 @@ export const runPipeline = async (
     const uiDecision =
       options.runtimeUI === false
         ? { run: false, reason: 'UI runtime inspection disabled' }
-        : !sandboxSupported()
+        : !(deps.sandboxSupported ?? sandboxSupported)()
           ? { run: false, reason: 'Sandboxed UI inspection is unavailable' }
           : await shouldInspectUI(reviewWorkspace, changedFiles)
     const runRust = options.runtimeRust !== false && rustFiles.length > 0
