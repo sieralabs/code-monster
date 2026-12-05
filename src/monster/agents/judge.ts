@@ -398,12 +398,14 @@ export const judgeFindings = (
           ...readLessonsFile(options.workspace ?? process.cwd()),
         ]),
   ].filter(isSuppressionLesson)
-  const occurrenceCounts = new Map<string, number>()
+  const occurrenceLines = new Map<string, Set<number>>()
   for (const rawFinding of input) {
     const parsed = FindingSchema.safeParse(rawFinding)
     if (!parsed.success) continue
     const key = `${normalizePath(parsed.data.file)}\0${normalizeText(parsed.data.message)}`
-    occurrenceCounts.set(key, (occurrenceCounts.get(key) ?? 0) + 1)
+    const lines = occurrenceLines.get(key) ?? new Set<number>()
+    lines.add(parsed.data.line)
+    occurrenceLines.set(key, lines)
   }
 
   const candidates: Finding[] = []
@@ -433,7 +435,7 @@ export const judgeFindings = (
     }
 
     const occurrenceKey = `${finding.file}\0${normalizeText(finding.message)}`
-    const allowLineShift = occurrenceCounts.get(occurrenceKey) === 1
+    const allowLineShift = occurrenceLines.get(occurrenceKey)?.size === 1
     if (memoryLessons.some((lesson) => matchesLesson(finding, lesson, allowLineShift))) {
       suppressed.push({ finding, reason: 'lesson-memory' })
       continue

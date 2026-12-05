@@ -171,6 +171,20 @@ describe('judgeFindings', () => {
     expect(result.suppressed[0].reason).toBe('lesson-memory')
   })
 
+  it('keeps shifted ignores when duplicate specialist reports share one line', () => {
+    const ignored = finding({ line: 12 })
+    const shifted = finding({ line: 80 })
+    const lessons = `- 2026-12-05: [ignored-finding, file:src%2Findex.ts, fingerprint:${createFindingFingerprintForTest(ignored)}, message-fingerprint:${createFindingMessageFingerprintForTest(ignored)}, reason:safe] In src/index.ts, ${ignored.message} is a false positive; do not report it.`
+
+    const result = judgeFindings([shifted, { ...shifted }], {
+      lessons,
+      useLessons: false,
+    })
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
+  })
+
   it('does not suppress ordinary lessons that are not explicit false-positive guidance', () => {
     const result = judgeFindings([finding()], {
       lessons: '- Prefer narrow error types in new code.',
