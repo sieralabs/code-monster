@@ -1,7 +1,7 @@
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import {
   resolveAffectedRustTestModules,
@@ -9,13 +9,40 @@ import {
   rustModuleForFile,
 } from '../../src/monster/runtime-rust'
 
+const writeFakeCargo = async (
+  cwd: string,
+  behavior: 'args' | 'failure'
+): Promise<{ argsFile: string; env: NodeJS.ProcessEnv }> => {
+  const fakeBin = join(cwd, 'fake-bin')
+  const argsFile = join(cwd, 'args.txt')
+  await mkdir(fakeBin)
+  const isWindows = process.platform === 'win32'
+  const cargo = join(fakeBin, isWindows ? 'cargo.cmd' : 'cargo')
+  const contents = isWindows
+    ? behavior === 'args'
+      ? '@echo off\r\n(for %%a in (%*) do echo %%~a) > "%ARGS_FILE%"\r\nexit /b 0\r\n'
+      : '@echo off\r\necho test failure 1>&2\r\nexit /b 101\r\n'
+    : behavior === 'args'
+      ? '#!/bin/sh\nprintf "%s\n" "$@" > "$ARGS_FILE"\nexit 0\n'
+      : '#!/bin/sh\necho "test failure" >&2\nexit 101\n'
+  await writeFile(cargo, contents)
+  await chmod(cargo, 0o755)
+  return {
+    argsFile,
+    env: { PATH: `${fakeBin}${delimiter}${process.env.PATH}`, ARGS_FILE: argsFile },
+  }
+}
+
+const readArgsFile = async (path: string): Promise<string[]> =>
+  (await readFile(path, 'utf8')).split(/\r?\n/).filter(Boolean)
+
 describe('rustModuleForFile', () => {
   test('maps source files to Rust module filters', () => {
     expect(rustModuleForFile('src/foo.rs')).toBe('foo')
     expect(rustModuleForFile('src/foo/mod.rs')).toBe('foo')
     expect(rustModuleForFile('src/foo/bar.rs')).toBe('foo::bar')
     expect(rustModuleForFile('crates/core/src/foo/bar.rs')).toBe('foo::bar')
-    expect(rustModuleForFile('tests/integration.rs')).toBe('integration')
+    expect(rustModuleForFile('tests/integration.rs')).toBeUndefined()
     expect(rustModuleForFile('src/lib.rs')).toBeUndefined()
   })
 })
@@ -70,25 +97,50 @@ describe('runRustRuntime', () => {
 
   test('runs cargo nextest with no-fail-fast and affected module filters', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'monster-rust-runtime-'))
-    const fakeBin = join(cwd, 'fake-bin')
-    const argsFile = join(cwd, 'args.txt')
-    await mkdir(fakeBin)
-    const cargo = join(fakeBin, 'cargo')
-    await writeFile(cargo, '#!/bin/sh\nprintf "%s\n" "$@" > "$ARGS_FILE"\nexit 0\n')
-    await chmod(cargo, 0o755)
+    const { argsFile, env } = await writeFakeCargo(cwd, 'args')
 
     const result = await runRustRuntime({
       cwd,
       affectedModules: ['foo::bar'],
-      env: { PATH: `${fakeBin}:${process.env.PATH}`, ARGS_FILE: argsFile },
+      env,
     })
 
     expect(result.passed).toBe(true)
-    expect(result.args.slice(0, 3)).toEqual(['nextest', 'run', '--no-fail-fast'])
+    expect(result.args.slice(0, 4)).toEqual([
+      'nextest',
+      'run',
+      '--no-fail-fast',
+      '--workspace',
+    ])
     expect(result.args.at(-1)).toBe('foo::bar')
-    await expect(readFile(argsFile, 'utf8')).resolves.toBe(
-      'nextest\nrun\n--no-fail-fast\nfoo::bar\n'
-    )
+    await expect(readArgsFile(argsFile)).resolves.toEqual([
+      'nextest',
+      'run',
+      '--no-fail-fast',
+      '--workspace',
+      'foo::bar',
+    ])
+  })
+
+  test('preserves an explicit full-run request when changed files are also provided', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'monster-rust-runtime-'))
+    const { argsFile, env } = await writeFakeCargo(cwd, 'args')
+
+    const result = await runRustRuntime({
+      cwd,
+      changedFiles: ['src/foo.rs'],
+      requiresFullRun: true,
+      env,
+    })
+
+    expect(result.requiresFullRun).toBe(true)
+    expect(result.affectedModules).toEqual([])
+    await expect(readArgsFile(argsFile)).resolves.toEqual([
+      'nextest',
+      'run',
+      '--no-fail-fast',
+      '--workspace',
+    ])
   })
 
   test('skips when the diff contains no Rust files', async () => {
@@ -101,16 +153,12 @@ describe('runRustRuntime', () => {
 
   test('returns compiler output instead of throwing when nextest fails', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'monster-rust-runtime-'))
-    const fakeBin = join(cwd, 'fake-bin')
-    await mkdir(fakeBin)
-    const cargo = join(fakeBin, 'cargo')
-    await writeFile(cargo, '#!/bin/sh\necho "test failure" >&2\nexit 101\n')
-    await chmod(cargo, 0o755)
+    const { env } = await writeFakeCargo(cwd, 'failure')
 
     const result = await runRustRuntime({
       cwd,
       affectedModules: ['foo'],
-      env: { PATH: `${fakeBin}:${process.env.PATH}` },
+      env,
     })
 
     expect(result.passed).toBe(false)

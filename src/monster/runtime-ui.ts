@@ -1,9 +1,9 @@
-import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, existsSync } from 'node:fs'
 import { mkdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { execa, type ResultPromise } from 'execa'
 import { chromium } from 'playwright'
 import { MONSTER_CONFIG } from './config'
 
@@ -245,15 +245,15 @@ export const resolveDevServerPlan = async (
       command: executableName('yarn'),
       args: ['dev', '--port', String(port)],
       port,
-      url: `http://127.0.0.1:${port}`,
+      url: `http://localhost:${port}`,
     }
   }
   if (packageManager === 'pnpm') {
     return {
       command: executableName('pnpm'),
-      args: ['run', 'dev', '--', '--port', String(port)],
+      args: ['run', 'dev', '--port', String(port)],
       port,
-      url: `http://127.0.0.1:${port}`,
+      url: `http://localhost:${port}`,
     }
   }
   if (packageManager === 'bun') {
@@ -261,55 +261,80 @@ export const resolveDevServerPlan = async (
       command: executableName('bun'),
       args: ['run', 'dev', '--port', String(port)],
       port,
-      url: `http://127.0.0.1:${port}`,
+      url: `http://localhost:${port}`,
     }
   }
   return {
     command: executableName('npm'),
     args: ['run', 'dev', '--', '--port', String(port)],
     port,
-    url: `http://127.0.0.1:${port}`,
+    url: `http://localhost:${port}`,
   }
 }
 
-const waitForExit = (child: ChildProcess, timeoutMs: number) =>
-  new Promise<boolean>((resolveExit) => {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      resolveExit(true)
-      return
-    }
-    const timer = setTimeout(() => resolveExit(false), timeoutMs)
-    child.once('exit', () => {
-      clearTimeout(timer)
-      resolveExit(true)
-    })
-  })
-
-const terminateProcessTree = async (child: ChildProcess): Promise<void> => {
-  if (child.exitCode !== null || child.signalCode !== null) return
-
-  if (process.platform !== 'win32' && child.pid) {
-    try {
-      process.kill(-child.pid, 'SIGTERM')
-    } catch {
-      child.kill('SIGTERM')
-    }
-  } else {
-    child.kill('SIGTERM')
+const waitForSettlement = async (
+  child: ResultPromise,
+  timeoutMs: number
+): Promise<boolean> => {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      child.then(
+        () => true,
+        () => true
+      ),
+      new Promise<boolean>((resolvePromise) => {
+        timer = setTimeout(() => resolvePromise(false), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
   }
+}
 
-  if (await waitForExit(child, 3_000)) return
+const processGroupExists = (pid: number): boolean => {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
 
-  if (process.platform !== 'win32' && child.pid) {
-    try {
-      process.kill(-child.pid, 'SIGKILL')
-    } catch {
+const waitForProcessGroupExit = async (
+  pid: number,
+  timeoutMs: number
+): Promise<boolean> => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!processGroupExists(pid)) return true
+    await sleep(100)
+  }
+  return !processGroupExists(pid)
+}
+
+const terminateProcessTree = async (child: ResultPromise): Promise<void> => {
+  const pid = child.pid
+  child.kill('SIGTERM')
+
+  if (process.platform === 'win32' || pid === undefined) {
+    if (!(await waitForSettlement(child, 3_000))) {
       child.kill('SIGKILL')
+      await waitForSettlement(child, 1_000)
     }
-  } else {
-    child.kill('SIGKILL')
+    return
   }
-  await waitForExit(child, 1_000)
+
+  // Execa starts the launcher in its own process group when killDescendants is enabled.
+  // A launcher exit is not proof that server workers in that group exited, so group
+  // liveness is the shutdown condition on POSIX systems.
+  if (await waitForProcessGroupExit(pid, 3_000)) {
+    await waitForSettlement(child, 500)
+    return
+  }
+  child.kill('SIGKILL')
+  await waitForProcessGroupExit(pid, 1_000)
+  await waitForSettlement(child, 500)
 }
 
 /** Start the target app's dev server and wait until it answers HTTP requests. */
@@ -323,7 +348,7 @@ export const startDevServer = async (
         command: options.command,
         args: options.args ?? [],
         port,
-        url: `http://127.0.0.1:${port}`,
+        url: `http://localhost:${port}`,
       }
     : await resolveDevServerPlan(cwd, port)
 
@@ -332,36 +357,45 @@ export const startDevServer = async (
   }
 
   const logs = { stdout: '', stderr: '' }
-  const child = spawn(plan.command, plan.args, {
+  const child = execa(plan.command, plan.args, {
     cwd,
     env: {
-      ...process.env,
       ...options.env,
-      HOST: '127.0.0.1',
+      HOST: 'localhost',
       PORT: String(port),
     },
-    detached: process.platform !== 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    buffer: false,
+    preferLocal: true,
+    killDescendants: true,
+    reject: false,
   })
 
-  child.stdout.on('data', (chunk: Buffer) => {
+  child.stdout?.on('data', (chunk: Buffer) => {
     logs.stdout = appendTail(logs.stdout, chunk.toString('utf8'))
   })
-  child.stderr.on('data', (chunk: Buffer) => {
+  child.stderr?.on('data', (chunk: Buffer) => {
     logs.stderr = appendTail(logs.stderr, chunk.toString('utf8'))
   })
 
   let exited = false
   let exitCode: number | null = null
-  let spawnError: Error | undefined
-  child.once('exit', (code) => {
-    exited = true
-    exitCode = code
-  })
-  child.once('error', (error) => {
-    exited = true
-    spawnError = error
-  })
+  let spawnErrorMessage: string | undefined
+  void child.then(
+    (result) => {
+      exited = true
+      exitCode = result.exitCode ?? null
+      if (result.exitCode === undefined) {
+        spawnErrorMessage = result.shortMessage || result.message
+      }
+    },
+    (error: unknown) => {
+      exited = true
+      spawnErrorMessage = error instanceof Error ? error.message : String(error)
+    }
+  )
 
   const stop = async () => terminateProcessTree(child)
   const ready = await waitForServer(
@@ -372,7 +406,7 @@ export const startDevServer = async (
   if (!ready || exited) {
     await stop()
     const detail =
-      spawnError?.message ||
+      spawnErrorMessage ||
       logs.stderr.trim() ||
       logs.stdout.trim() ||
       'no dev-server output captured'

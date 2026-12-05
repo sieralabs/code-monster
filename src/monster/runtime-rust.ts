@@ -1,9 +1,6 @@
-import { execFile } from 'node:child_process'
 import { performance } from 'node:perf_hooks'
 import { resolve } from 'node:path'
-import { promisify } from 'node:util'
-
-const execFileAsync = promisify(execFile)
+import { execa } from 'execa'
 
 export interface RustModuleResolution {
   /** Rust test-name filters in module-path form, for example `foo::bar`. */
@@ -41,13 +38,6 @@ export interface RustRuntimeResult {
   durationMs: number
 }
 
-interface ExecError {
-  code?: number | string
-  stdout?: string
-  stderr?: string
-  message?: string
-}
-
 const normalizePath = (file: string): string =>
   file.replaceAll('\\', '/').replace(/^\.\//, '')
 
@@ -56,16 +46,11 @@ const rustModuleSegment = (segment: string): string | undefined => {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(stem) ? stem : undefined
 }
 
-/** Map one Rust source/test file to the narrowest stable nextest module filter. */
+/** Map one Rust library source file to the narrowest stable nextest module filter. */
 export const rustModuleForFile = (file: string): string | undefined => {
   const parts = normalizePath(file).split('/').filter(Boolean)
   const fileName = parts.at(-1)
   if (!fileName?.endsWith('.rs')) return undefined
-
-  const testsIndex = parts.indexOf('tests')
-  if (testsIndex >= 0 && testsIndex === parts.length - 2) {
-    return rustModuleSegment(fileName)
-  }
 
   const sourceIndex = parts.lastIndexOf('src')
   if (sourceIndex < 0 || sourceIndex >= parts.length - 1) return undefined
@@ -88,7 +73,11 @@ export const rustModuleForFile = (file: string): string | undefined => {
   return segments.join('::')
 }
 
-/** Derive nextest filters from changed files, widening to a full run for crate-wide changes. */
+/**
+ * Derive nextest filters from changed files, widening to a full run for crate-wide changes.
+ * Integration-test filenames are deliberately not used as filters: they name test binaries,
+ * while positional nextest filters match test names.
+ */
 export const resolveAffectedRustTestModules = (
   changedFiles: string[]
 ): RustModuleResolution => {
@@ -129,11 +118,35 @@ const firstOutputLine = (stdout: string, stderr: string): string => {
   return firstLine ?? 'cargo nextest exited unsuccessfully'
 }
 
+const outputText = (value: unknown): string => (typeof value === 'string' ? value : '')
+
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
+
+const skippedResult = (
+  reason: string,
+  requiresFullRun: boolean,
+  started: number
+): RustRuntimeResult => ({
+  passed: true,
+  skipped: true,
+  reason,
+  affectedModules: [],
+  requiresFullRun,
+  command: 'cargo',
+  args: [],
+  exitCode: null,
+  stdout: '',
+  stderr: '',
+  durationMs: Math.round(performance.now() - started),
+})
+
 /**
  * Run cargo nextest for affected Rust modules only.
  *
- * `requiresFullRun` intentionally means no positional filter: crate-wide changes such as
- * Cargo.toml, build.rs, lib.rs, or main.rs can affect tests outside a single module.
+ * `--workspace` is intentionally included: positional filters scope which tests run, but
+ * they do not select the workspace packages that own changed files. Crate-wide changes use
+ * no positional filters because they can affect tests outside a single module.
  */
 export const runRustRuntime = async (
   options: RustRuntimeOptions = {}
@@ -147,53 +160,21 @@ export const runRustRuntime = async (
   if (modules === undefined && options.changedFiles !== undefined) {
     const resolution = resolveAffectedRustTestModules(options.changedFiles)
     modules = resolution.modules
-    requiresFullRun = resolution.requiresFullRun
+    requiresFullRun = requiresFullRun || resolution.requiresFullRun
     if (!requiresFullRun && resolution.rustFiles.length > 0 && modules.length === 0) {
-      return {
-        passed: true,
-        skipped: true,
-        reason: 'No affected Rust test modules could be derived',
-        affectedModules: [],
+      return skippedResult(
+        'No affected Rust test modules could be derived',
         requiresFullRun,
-        command: 'cargo',
-        args: [],
-        exitCode: null,
-        stdout: '',
-        stderr: '',
-        durationMs: Math.round(performance.now() - started),
-      }
+        started
+      )
     }
     if (!requiresFullRun && resolution.rustFiles.length === 0) {
-      return {
-        passed: true,
-        skipped: true,
-        reason: 'No Rust files changed',
-        affectedModules: [],
-        requiresFullRun,
-        command: 'cargo',
-        args: [],
-        exitCode: null,
-        stdout: '',
-        stderr: '',
-        durationMs: Math.round(performance.now() - started),
-      }
+      return skippedResult('No Rust files changed', requiresFullRun, started)
     }
   }
 
   if (modules !== undefined && modules.length === 0 && !requiresFullRun) {
-    return {
-      passed: true,
-      skipped: true,
-      reason: 'No affected Rust modules provided',
-      affectedModules: [],
-      requiresFullRun,
-      command: 'cargo',
-      args: [],
-      exitCode: null,
-      stdout: '',
-      stderr: '',
-      durationMs: Math.round(performance.now() - started),
-    }
+    return skippedResult('No affected Rust modules provided', requiresFullRun, started)
   }
 
   const filters = requiresFullRun ? [] : (modules ?? [])
@@ -201,34 +182,40 @@ export const runRustRuntime = async (
     'nextest',
     'run',
     '--no-fail-fast',
+    '--workspace',
     ...(options.extraArgs ?? []),
     ...filters,
   ]
 
   try {
-    const { stdout, stderr } = await execFileAsync('cargo', args, {
+    const result = await execa('cargo', args, {
       cwd,
-      env: options.env ? { ...process.env, ...options.env } : process.env,
+      env: options.env,
       timeout: timeoutMs,
-      killSignal: 'SIGTERM',
       maxBuffer: 32 * 1024 * 1024,
+      reject: false,
     })
+    const stdout = outputText(result.stdout)
+    const stderrOutput = outputText(result.stderr)
+    const passed = result.exitCode === 0
+    const stderr = passed
+      ? stderrOutput
+      : stderrOutput || result.shortMessage || result.message || 'cargo nextest failed'
     return {
-      passed: true,
+      passed,
       skipped: false,
       affectedModules: filters,
       requiresFullRun,
       command: 'cargo',
       args,
-      exitCode: 0,
+      exitCode: result.exitCode ?? null,
       stdout,
       stderr,
+      failureSummary: passed ? undefined : firstOutputLine(stdout, stderr),
       durationMs: Math.round(performance.now() - started),
     }
   } catch (error) {
-    const err = error as ExecError
-    const stdout = err.stdout ?? ''
-    const stderr = err.stderr || err.message || String(error)
+    const stderr = errorMessage(error)
     return {
       passed: false,
       skipped: false,
@@ -236,10 +223,10 @@ export const runRustRuntime = async (
       requiresFullRun,
       command: 'cargo',
       args,
-      exitCode: typeof err.code === 'number' ? err.code : null,
-      stdout,
+      exitCode: null,
+      stdout: '',
       stderr,
-      failureSummary: firstOutputLine(stdout, stderr),
+      failureSummary: firstOutputLine('', stderr),
       durationMs: Math.round(performance.now() - started),
     }
   }

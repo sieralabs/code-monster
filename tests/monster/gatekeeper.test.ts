@@ -1,7 +1,7 @@
 import { chmod, mkdir, writeFile } from 'node:fs/promises'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import { runGatekeeper } from '../../src/monster/gatekeeper'
 
@@ -15,8 +15,12 @@ const makeTool = async (
 ): Promise<void> => {
   const bin = join(cwd, 'node_modules', '.bin')
   await mkdir(bin, { recursive: true })
-  const path = join(bin, name)
-  await writeFile(path, `#!/bin/sh\nprintf '%s' '${output}' >&2\nexit ${exitCode}\n`)
+  const isWindows = process.platform === 'win32'
+  const path = join(bin, isWindows ? `${name}.cmd` : name)
+  const contents = isWindows
+    ? `@echo off\n${output ? `echo ${output} 1>&2\n` : ''}exit /b ${exitCode}\n`
+    : `#!/bin/sh\nprintf '%s' '${output}' >&2\nexit ${exitCode}\n`
+  await writeFile(path, contents)
   await chmod(path, 0o755)
 }
 
@@ -57,19 +61,39 @@ describe('runGatekeeper', () => {
     await writeFile(join(cwd, 'Cargo.toml'), '[package]\nname = "fixture"\n')
     const fakeBin = join(cwd, 'fake-bin')
     await mkdir(fakeBin)
-    const cargo = join(fakeBin, 'cargo')
-    await writeFile(cargo, '#!/bin/sh\nexit 0\n')
+    const isWindows = process.platform === 'win32'
+    const cargo = join(fakeBin, isWindows ? 'cargo.cmd' : 'cargo')
+    await writeFile(cargo, isWindows ? '@echo off\nexit /b 0\n' : '#!/bin/sh\nexit 0\n')
     await chmod(cargo, 0o755)
 
     const result = await runGatekeeper({
       cwd,
-      env: { PATH: `${fakeBin}:${process.env.PATH}` },
+      env: { PATH: `${fakeBin}${delimiter}${process.env.PATH}` },
     })
 
     const clippy = result.checks.find((check) => check.tool === 'cargo-clippy')
     expect(result.passed).toBe(true)
     expect(clippy?.args).toEqual(['clippy', '--', '-D', 'warnings'])
   })
+
+  test('fails closed when bounded TypeScript detection is incomplete', async () => {
+    const cwd = fixture()
+    for (let index = 0; index < 5_001; index += 1) {
+      await writeFile(join(cwd, `file-${index}.txt`), 'x')
+    }
+    await mkdir(join(cwd, 'src'))
+    await writeFile(join(cwd, 'src', 'index.ts'), 'export {}\n')
+
+    const result = await runGatekeeper({ cwd })
+
+    expect(result.passed).toBe(false)
+    expect(result.shouldInvokeLLM).toBe(false)
+    expect(result.blockingReasons[0]).toContain('TypeScript detection reached')
+    expect(result.checks).toEqual([])
+
+    const explicit = await runGatekeeper({ cwd, typescript: false })
+    expect(explicit.passed).toBe(true)
+  }, 20_000)
 
   test('skips language gates that do not apply', async () => {
     const result = await runGatekeeper({ cwd: fixture() })

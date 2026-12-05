@@ -21,6 +21,18 @@ const chromeOnPath = (): string | undefined => {
   return undefined
 }
 
+const writeServer = async (cwd: string, ignoreSigterm = false): Promise<void> => {
+  await writeFile(
+    join(cwd, 'server.js'),
+    `const http = require('node:http')
+${ignoreSigterm ? "process.on('SIGTERM', () => {})\n" : ''}http.createServer((req, res) => {
+  res.writeHead(200, { 'content-type': 'text/html' })
+  res.end('<!doctype html><title>fixture</title><h1>fixture</h1>')
+}).listen(Number(process.env.PORT), '127.0.0.1')
+`
+  )
+}
+
 describe('runRuntimeUIAudit integration', () => {
   test.skipIf(!chromeOnPath())(
     'starts a dev server, captures both viewport screenshots, and stops cleanly',
@@ -32,15 +44,7 @@ describe('runRuntimeUIAudit integration', () => {
         join(cwd, 'package.json'),
         JSON.stringify({ scripts: { dev: 'node server.js' } })
       )
-      await writeFile(
-        join(cwd, 'server.js'),
-        `const http = require('node:http')
-http.createServer((req, res) => {
-  res.writeHead(200, { 'content-type': 'text/html' })
-  res.end('<!doctype html><title>fixture</title><h1>fixture</h1>')
-}).listen(Number(process.env.PORT), '127.0.0.1')
-`
-      )
+      await writeServer(cwd)
 
       const bundle = await runRuntimeUIAudit({
         cwd,
@@ -53,7 +57,7 @@ http.createServer((req, res) => {
       })
 
       expect(bundle.passed).toBe(true)
-      expect(bundle.devServer?.url).toBe('http://127.0.0.1:31099')
+      expect(bundle.devServer?.url).toBe('http://localhost:31099')
       expect(bundle.screenshots).toHaveLength(2)
       for (const screenshot of bundle.screenshots) {
         expect(existsSync(screenshot.path)).toBe(true)
@@ -61,6 +65,39 @@ http.createServer((req, res) => {
       expect(bundle.consoleErrors).toEqual([])
       expect(bundle.pageErrors).toEqual([])
       expect(bundle.networkErrors).toEqual([])
+    },
+    20_000
+  )
+
+  test.skipIf(!chromeOnPath())(
+    'kills a surviving server worker when its launcher exits on SIGTERM',
+    async () => {
+      const cwd = mkdtempSync(join(tmpdir(), 'monster-ui-e2e-orphan-'))
+      const outputDir = join(cwd, 'audit')
+      await writeFile(
+        join(cwd, 'launcher.js'),
+        `const { spawn } = require('node:child_process')
+const { join } = require('node:path')
+spawn(process.execPath, [join(__dirname, 'server.js')], { stdio: 'inherit' })
+process.on('SIGTERM', () => process.exit(0))
+setInterval(() => {}, 1000)
+`
+      )
+      await writeServer(cwd, true)
+
+      const bundle = await runRuntimeUIAudit({
+        cwd,
+        port: 31_098,
+        routes: ['/'],
+        outputDir,
+        devServer: { command: process.execPath, args: [join(cwd, 'launcher.js')] },
+        startupTimeoutMs: 10_000,
+        navigationTimeoutMs: 10_000,
+        settleMs: 50,
+      })
+
+      expect(bundle.passed).toBe(true)
+      await expect(fetch(bundle.baseUrl)).rejects.toThrow()
     },
     20_000
   )

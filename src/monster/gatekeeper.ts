@@ -1,10 +1,7 @@
-import { execFile } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { promisify } from 'node:util'
-
-const execFileAsync = promisify(execFile)
+import { execa } from 'execa'
 
 export type GatekeeperLanguage = 'typescript' | 'rust'
 export type GatekeeperTool = 'tsc' | 'biome' | 'cargo-clippy'
@@ -36,6 +33,8 @@ export interface GatekeeperResult {
   languages: GatekeeperLanguage[]
   checks: GatekeeperCommandResult[]
   skippedChecks: GatekeeperSkippedCheck[]
+  /** Non-command reasons that conservatively block model review, such as incomplete detection. */
+  blockingReasons: string[]
   failureSummary: string[]
   durationMs: number
 }
@@ -46,13 +45,6 @@ export interface GatekeeperOptions {
   rust?: boolean
   timeoutMs?: number
   env?: NodeJS.ProcessEnv
-}
-
-interface ExecError {
-  code?: number | string
-  stdout?: string
-  stderr?: string
-  message?: string
 }
 
 const IGNORED_DIRECTORIES = new Set([
@@ -69,19 +61,16 @@ const IGNORED_DIRECTORIES = new Set([
 
 const TYPESCRIPT_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts'])
 
-const localBin = (cwd: string, name: string): string => {
-  const executable = process.platform === 'win32' ? `${name}.cmd` : name
-  const path = join(cwd, 'node_modules', '.bin', executable)
-  return existsSync(path) ? path : name
-}
+type TypeScriptDetection = 'found' | 'absent' | 'incomplete'
 
-const hasTypeScriptSources = (cwd: string, cap = 500): boolean => {
-  if (existsSync(join(cwd, 'tsconfig.json'))) return true
+const detectTypeScriptSources = (cwd: string, cap = 5_000): TypeScriptDetection => {
+  if (existsSync(join(cwd, 'tsconfig.json'))) return 'found'
 
   const pending = [cwd]
   let visited = 0
-  while (pending.length > 0 && visited < cap) {
-    const directory = pending.pop()
+  while (pending.length > 0) {
+    if (visited >= cap) return 'incomplete'
+    const directory = pending.shift()
     if (!directory) break
 
     let entries
@@ -92,23 +81,28 @@ const hasTypeScriptSources = (cwd: string, cap = 500): boolean => {
     }
 
     for (const entry of entries) {
-      if (visited >= cap) return false
+      if (visited >= cap) return 'incomplete'
       visited += 1
       const path = join(directory, entry.name)
       if (entry.isDirectory()) {
         if (!IGNORED_DIRECTORIES.has(entry.name)) pending.push(path)
       } else if (entry.isFile() && TYPESCRIPT_EXTENSIONS.has(extname(entry.name))) {
-        return true
+        return 'found'
       }
     }
   }
-  return false
+  return 'absent'
 }
 
 const truncate = (value: string, maxLength = 1_000): string => {
   const trimmed = value.trim()
   return trimmed.length > maxLength ? `${trimmed.slice(0, maxLength)}…` : trimmed
 }
+
+const outputText = (value: unknown): string => (typeof value === 'string' ? value : '')
+
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
 
 const runCommand = async (
   language: GatekeeperLanguage,
@@ -121,35 +115,40 @@ const runCommand = async (
 ): Promise<GatekeeperCommandResult> => {
   const started = performance.now()
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, {
+    const result = await execa(command, args, {
       cwd,
-      env: env ? { ...process.env, ...env } : process.env,
+      env,
       timeout: timeoutMs,
-      killSignal: 'SIGTERM',
       maxBuffer: 32 * 1024 * 1024,
+      preferLocal: true,
+      reject: false,
     })
+    const stdout = outputText(result.stdout)
+    const stderrOutput = outputText(result.stderr)
+    const passed = result.exitCode === 0
     return {
       language,
       tool,
       command,
       args,
-      status: 'passed',
-      exitCode: 0,
+      status: passed ? 'passed' : 'failed',
+      exitCode: result.exitCode ?? null,
       stdout,
-      stderr,
+      stderr: passed
+        ? stderrOutput
+        : stderrOutput || result.shortMessage || result.message || 'Command failed',
       durationMs: Math.round(performance.now() - started),
     }
   } catch (error) {
-    const err = error as ExecError
     return {
       language,
       tool,
       command,
       args,
       status: 'failed',
-      exitCode: typeof err.code === 'number' ? err.code : null,
-      stdout: err.stdout ?? '',
-      stderr: err.stderr || err.message || String(error),
+      exitCode: null,
+      stdout: '',
+      stderr: errorMessage(error),
       durationMs: Math.round(performance.now() - started),
     }
   }
@@ -169,6 +168,8 @@ const firstOutputLine = (check: GatekeeperCommandResult): string => {
  *
  * The function never throws for a failing compiler/linter: tool output is returned in
  * the result so the review pipeline can decide whether to repair or report it first.
+ * If bounded project detection cannot prove whether TypeScript applies, the gate fails
+ * closed unless the caller explicitly passes the `typescript` override.
  */
 export const runGatekeeper = async (
   options: GatekeeperOptions = {}
@@ -176,7 +177,12 @@ export const runGatekeeper = async (
   const started = performance.now()
   const cwd = resolve(options.cwd ?? process.cwd())
   const timeoutMs = options.timeoutMs ?? 120_000
-  const typescriptEnabled = options.typescript ?? hasTypeScriptSources(cwd)
+  const typeScriptDetection = detectTypeScriptSources(cwd)
+  const typeScriptDetectionIncomplete =
+    options.typescript === undefined && typeScriptDetection === 'incomplete'
+  const typescriptEnabled =
+    options.typescript ??
+    (!typeScriptDetectionIncomplete && typeScriptDetection === 'found')
   const rustEnabled = options.rust ?? existsSync(join(cwd, 'Cargo.toml'))
 
   const languages: GatekeeperLanguage[] = []
@@ -184,23 +190,22 @@ export const runGatekeeper = async (
   if (rustEnabled) languages.push('rust')
 
   const skippedChecks: GatekeeperSkippedCheck[] = []
+  const blockingReasons: string[] = []
   const pending: Array<Promise<GatekeeperCommandResult>> = []
+
+  if (typeScriptDetectionIncomplete) {
+    blockingReasons.push(
+      'TypeScript detection reached its search limit; pass the typescript option explicitly'
+    )
+  }
 
   if (typescriptEnabled) {
     pending.push(
-      runCommand(
-        'typescript',
-        'tsc',
-        localBin(cwd, 'tsc'),
-        ['--noEmit'],
-        cwd,
-        timeoutMs,
-        options.env
-      ),
+      runCommand('typescript', 'tsc', 'tsc', ['--noEmit'], cwd, timeoutMs, options.env),
       runCommand(
         'typescript',
         'biome',
-        localBin(cwd, 'biome'),
+        'biome',
         ['lint', '.'],
         cwd,
         timeoutMs,
@@ -208,17 +213,12 @@ export const runGatekeeper = async (
       )
     )
   } else {
+    const reason = typeScriptDetectionIncomplete
+      ? 'TypeScript detection incomplete; pass the typescript option explicitly'
+      : 'No TypeScript sources or tsconfig.json found'
     skippedChecks.push(
-      {
-        language: 'typescript',
-        tool: 'tsc',
-        reason: 'No TypeScript sources or tsconfig.json found',
-      },
-      {
-        language: 'typescript',
-        tool: 'biome',
-        reason: 'No TypeScript sources or tsconfig.json found',
-      }
+      { language: 'typescript', tool: 'tsc', reason },
+      { language: 'typescript', tool: 'biome', reason }
     )
   }
 
@@ -244,7 +244,7 @@ export const runGatekeeper = async (
 
   const checks = await Promise.all(pending)
   const failures = checks.filter((check) => check.status === 'failed')
-  const passed = failures.length === 0
+  const passed = failures.length === 0 && blockingReasons.length === 0
 
   return {
     passed,
@@ -252,9 +252,11 @@ export const runGatekeeper = async (
     languages,
     checks,
     skippedChecks,
-    failureSummary: failures.map(
-      (check) => `${check.tool} failed: ${firstOutputLine(check)}`
-    ),
+    blockingReasons,
+    failureSummary: [
+      ...blockingReasons,
+      ...failures.map((check) => `${check.tool} failed: ${firstOutputLine(check)}`),
+    ],
     durationMs: Math.round(performance.now() - started),
   }
 }
