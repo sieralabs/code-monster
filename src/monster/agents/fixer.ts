@@ -717,7 +717,7 @@ export const filesChangedByPatch = (patch: string): string[] => {
       continue
     }
     if (inHunk) {
-      if (line.startsWith(' ')) {
+      if (line.startsWith(' ') || line === '') {
         remainingOld--
         remainingNew--
       } else if (line.startsWith('-')) {
