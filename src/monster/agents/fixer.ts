@@ -271,6 +271,7 @@ export const prepareFixWorktree = async (options: {
       'worktree',
       'add',
       '--detach',
+      '--no-checkout',
       worktree,
       checkoutRevision,
     ])

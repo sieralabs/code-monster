@@ -274,6 +274,21 @@ const installPrePushHook = async (workspace: string, force: boolean): Promise<st
     ['-C', workspace, 'config', '--get', 'core.hooksPath'],
     { reject: false }
   )
+  const hooksPathScope = await execa(
+    'git',
+    ['-C', workspace, 'config', '--show-scope', '--get', 'core.hooksPath'],
+    { reject: false }
+  )
+  if (
+    configuredHooksPath.exitCode === 0 &&
+    hooksPathScope.exitCode === 0 &&
+    !hooksPathScope.stdout.startsWith('local') &&
+    !force
+  ) {
+    throw new Error(
+      `Refusing to modify shared core.hooksPath from ${hooksPathScope.stdout.trim()}; use --force only if this installation should affect every repository using it`
+    )
+  }
   let hooksDir: string
   if (configuredHooksPath.exitCode === 0 && configuredHooksPath.stdout.trim()) {
     const topLevel = await gitOutput(workspace, ['rev-parse', '--show-toplevel'])

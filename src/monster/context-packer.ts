@@ -111,7 +111,11 @@ export const buildContextDiffArgs = (
   if (options.baseSha && options.headSha) {
     const base = assertSafeRef(options.baseSha, 'baseSha')
     const head = assertSafeRef(options.headSha, 'headSha')
-    args.push(`${base}...${head}`)
+    if (options.forceTwoDotDiff === true) {
+      args.push(base, head)
+    } else {
+      args.push(`${base}...${head}`)
+    }
   } else if (options.baseSha || options.headSha) {
     throw new Error('baseSha and headSha must be provided together')
   } else {

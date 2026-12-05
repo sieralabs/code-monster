@@ -130,13 +130,21 @@ export const runPipeline = async (
   const deps = dependencies(options.deps)
   const resolvedHeadSha = options.headSha
     ? (
-        await execa('git', [
-          '-C',
-          workspace,
-          'rev-parse',
-          '--verify',
-          `${options.headSha}^{commit}`,
-        ])
+        await execa(
+          'git',
+          ['-C', workspace, 'rev-parse', '--verify', `${options.headSha}^{commit}`],
+          {
+            env: {
+              GIT_INDEX_FILE: undefined,
+              GIT_DIR: undefined,
+              GIT_WORK_TREE: undefined,
+              GIT_COMMON_DIR: undefined,
+              GIT_OBJECT_DIRECTORY: undefined,
+              GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+              GIT_PREFIX: undefined,
+            },
+          }
+        )
       ).stdout.trim()
     : undefined
   const reviewWorktree = await prepareFixWorktree({
