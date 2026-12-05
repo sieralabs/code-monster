@@ -364,6 +364,9 @@ export const startDevServer = async (
   }
 
   const logs = { stdout: '', stderr: '' }
+  if (!sandboxSupported()) {
+    throw new Error('Sandboxed UI audit requires Linux user namespaces')
+  }
   const serverEnv = {
     ...safeChildEnvironment(options.env),
     HOST: 'localhost',

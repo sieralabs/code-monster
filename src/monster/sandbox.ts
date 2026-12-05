@@ -258,21 +258,18 @@ exec "$@"
 }
 
 /**
- * Run verification commands in the sandbox. Set MONSTER_ALLOW_UNSAFE_FIXER=1 only
- * for platforms that cannot create Linux user namespaces.
+ * Run verification commands in the sandbox; verification fails closed when Linux user namespaces are unavailable.
  */
 export const createVerificationCommandRunner = (options: {
   workspace: string
   dependencyWorkspace?: string
 }): CommandRunner => {
   if (!sandboxSupported()) {
-    if (process.env.MONSTER_ALLOW_UNSAFE_FIXER === '1') return directCommandRunner
     return async () => ({
       failed: true,
       exitCode: null,
       stdout: '',
-      stderr:
-        'Sandboxed fixer verification requires Linux user namespaces; set MONSTER_ALLOW_UNSAFE_FIXER=1 to bypass isolation',
+      stderr: 'Sandboxed fixer verification requires Linux user namespaces',
     })
   }
 
