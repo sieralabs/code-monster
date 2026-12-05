@@ -396,6 +396,7 @@ export const startDevServer = async (
         stderr: 'pipe',
         buffer: false,
         preferLocal: true,
+        extendEnv: false,
         killDescendants: true,
         reject: false,
       })

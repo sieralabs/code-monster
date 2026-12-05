@@ -244,7 +244,7 @@ export const runGatekeeper = async (
         'rust',
         'cargo-clippy',
         'cargo',
-        ['clippy', '--', '-D', 'warnings'],
+        ['clippy', '--locked', '--', '-D', 'warnings'],
         cwd,
         timeoutMs,
         options.env,

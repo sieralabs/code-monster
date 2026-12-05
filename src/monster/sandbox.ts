@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { execa } from 'execa'
 
@@ -23,6 +23,8 @@ export type CommandRunner = (
   args: string[],
   request: CommandExecutionRequest
 ) => Promise<CommandExecutionResult>
+
+const outputText = (value: unknown): string => (typeof value === 'string' ? value : '')
 
 const SENSITIVE_ENV_PATTERN =
   /(key|token|secret|password|passwd|credential|authorization|auth|cookie|session)/i
@@ -51,6 +53,7 @@ export const directCommandRunner: CommandRunner = (command, args, request) =>
     timeout: request.timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
     preferLocal: request.preferLocal ?? false,
+    extendEnv: false,
     reject: false,
   })
 
@@ -58,13 +61,13 @@ const sandboxEnvironment = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const allowed: NodeJS.ProcessEnv = {
     HOME: '/tmp',
     TMPDIR: '/tmp',
-    PATH: '/tmp/node_modules/.bin:/tmp/.monster-runtime/node/bin:/tmp/.monster-runtime/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+    PATH: '/tmp/node_modules/.bin:/mnt/bin:/media/bin:/run/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
     LANG: process.env.LANG ?? 'C.UTF-8',
     CI: process.env.CI,
     npm_config_cache: '/tmp/.npm',
     CARGO_TERM_COLOR: 'never',
-    RUSTUP_HOME: '/tmp/.monster-runtime/rustup',
-    CARGO_HOME: '/tmp/.monster-runtime/cargo',
+    RUSTUP_HOME: '/srv',
+    CARGO_HOME: '/media',
   }
 
   const protectedKeys = new Set(['PATH', 'HOME', 'TMPDIR', 'RUSTUP_HOME', 'CARGO_HOME'])
@@ -85,6 +88,28 @@ export const sandboxSupported = (): boolean =>
 
 const validSandboxPath = (path: string): boolean =>
   !path.includes('\n') && !path.includes('\r')
+
+const DEPENDENCY_LOCKFILES = new Set([
+  'Cargo.lock',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+])
+
+const overlayLockfileChanges = (directory: string): string[] => {
+  const changes: string[] = []
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name)
+      if (entry.isDirectory()) walk(path)
+      else if (DEPENDENCY_LOCKFILES.has(entry.name)) changes.push(path)
+    }
+  }
+  if (existsSync(directory)) walk(directory)
+  return changes
+}
 
 interface SandboxLaunchOptions {
   workspace: string
@@ -136,37 +161,44 @@ fi
 mount --bind "$MONSTER_SANDBOX_SOURCE" /tmp
 mount -o remount,bind,ro /tmp
 mount -t overlay overlay -o lowerdir=/tmp,upperdir="$MONSTER_SANDBOX_UPPER",workdir="$MONSTER_SANDBOX_WORK" /tmp
-mkdir -p /tmp/.monster-runtime/node /tmp/.monster-runtime/cargo /tmp/.monster-runtime/rustup /tmp/node_modules
-mount --bind "$MONSTER_SANDBOX_NODE" /tmp/.monster-runtime/node
-mount -o remount,bind,ro /tmp/.monster-runtime/node
+mkdir -p /tmp/node_modules
+mount --bind "$MONSTER_SANDBOX_NODE" /mnt
+mount -o remount,bind,ro /mnt
 if [ "$MONSTER_SANDBOX_HAS_DEPS" = "1" ]; then
   mount --bind "$MONSTER_SANDBOX_DEPMIRROR" /tmp/node_modules
   mount -o remount,bind,ro /tmp/node_modules
+  mkdir -p /tmp/node_modules/.vite 2>/dev/null || true
+  mount -t tmpfs tmpfs /tmp/node_modules/.vite 2>/dev/null || true
 fi
 if [ -d "$MONSTER_SANDBOX_CARGO" ]; then
-  mount --bind "$MONSTER_SANDBOX_CARGO" /tmp/.monster-runtime/cargo
-  mount -o remount,bind,ro /tmp/.monster-runtime/cargo
+  mount --bind "$MONSTER_SANDBOX_CARGO" /media
+  mount -o remount,bind,ro /media
 fi
 if [ -d "$MONSTER_SANDBOX_RUSTUP" ]; then
-  mount --bind "$MONSTER_SANDBOX_RUSTUP" /tmp/.monster-runtime/rustup
-  mount -o remount,bind,ro /tmp/.monster-runtime/rustup
+  mount --bind "$MONSTER_SANDBOX_RUSTUP" /srv
+  mount -o remount,bind,ro /srv
+fi
+if [ "$MONSTER_SANDBOX_SOURCE" != "/tmp" ] && [ "$MONSTER_SANDBOX_SOURCE" != "/" ]; then
+  mount -t tmpfs tmpfs "$MONSTER_SANDBOX_SOURCE" 2>/dev/null || true
 fi
 mount -t tmpfs tmpfs /home
 mount -t tmpfs tmpfs /var/tmp
 mount -t tmpfs tmpfs /opt
-mount -t tmpfs tmpfs /run
-mount -t tmpfs tmpfs /mnt
-mount -t tmpfs tmpfs /media
-mount -t tmpfs tmpfs /srv
-unset MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS
+if [ -d "$MONSTER_SANDBOX_BUN" ]; then
+  mount --bind "$MONSTER_SANDBOX_BUN" /run
+  mount -o remount,bind,ro /run
+else
+  mount -t tmpfs tmpfs /run
+fi
+unset MONSTER_SANDBOX_SOURCE MONSTER_SANDBOX_DEPS MONSTER_SANDBOX_DEPMIRROR MONSTER_SANDBOX_NODE MONSTER_SANDBOX_CARGO MONSTER_SANDBOX_RUSTUP MONSTER_SANDBOX_UPPER MONSTER_SANDBOX_WORK MONSTER_SANDBOX_HAS_DEPS MONSTER_SANDBOX_BUN
 cd /tmp
 exec "$@"
 `
 
   const sandboxCommand = options.command.startsWith(`${nodeRoot}/`)
-    ? `/tmp/.monster-runtime/node/${options.command.slice(nodeRoot.length + 1)}`
+    ? `/mnt/${options.command.slice(nodeRoot.length + 1)}`
     : options.command.startsWith(`${cargoHome}/`)
-      ? `/tmp/.monster-runtime/cargo/${options.command.slice(cargoHome.length + 1)}`
+      ? `/media/${options.command.slice(cargoHome.length + 1)}`
       : options.command
 
   const sandboxArgs = options.args.map((argument) =>
@@ -188,6 +220,7 @@ exec "$@"
     ],
     {
       reject: false,
+      extendEnv: false,
       maxBuffer: 32 * 1024 * 1024,
       ...execaOptions,
       env: {
@@ -201,11 +234,16 @@ exec "$@"
         MONSTER_SANDBOX_UPPER: overlayUpper,
         MONSTER_SANDBOX_WORK: overlayWork,
         MONSTER_SANDBOX_HAS_DEPS: existsSync(dependencySource) ? '1' : '0',
+        MONSTER_SANDBOX_BUN: join(home, '.bun'),
       },
     }
   )
+  const sandboxLockfileChanges: string[] = []
+  ;(child as unknown as { sandboxLockfileChanges: string[] }).sandboxLockfileChanges =
+    sandboxLockfileChanges
   child
     .finally(async () => {
+      sandboxLockfileChanges.push(...overlayLockfileChanges(overlayUpper))
       await execa('rm', ['-rf', overlayBase], { reject: false })
     })
     .catch(() => {})
@@ -231,8 +269,8 @@ export const createVerificationCommandRunner = (options: {
     })
   }
 
-  return async (command, args, request) =>
-    spawnSandboxedProcess(
+  return async (command, args, request) => {
+    const child = spawnSandboxedProcess(
       {
         workspace: options.workspace,
         dependencyWorkspace: options.dependencyWorkspace,
@@ -242,4 +280,16 @@ export const createVerificationCommandRunner = (options: {
       },
       { timeout: request.timeoutMs }
     )
+    const result = await child
+    const lockfileChanges = (child as unknown as { sandboxLockfileChanges?: string[] })
+      .sandboxLockfileChanges
+    if (!lockfileChanges?.length) return result
+    return {
+      ...result,
+      failed: true,
+      exitCode: result.exitCode ?? 1,
+      stderr: `${outputText(result.stderr)}
+verification modified dependency lockfiles: ${lockfileChanges.length}`.trim(),
+    }
+  }
 }

@@ -103,7 +103,7 @@ describe('runGatekeeper', () => {
 
     const clippy = result.checks.find((check) => check.tool === 'cargo-clippy')
     expect(result.passed).toBe(true)
-    expect(clippy?.args).toEqual(['clippy', '--', '-D', 'warnings'])
+    expect(clippy?.args).toEqual(['clippy', '--locked', '--', '-D', 'warnings'])
   })
 
   test('fails closed when bounded TypeScript detection is incomplete', async () => {
