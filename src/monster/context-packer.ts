@@ -136,8 +136,21 @@ export interface ReviewCapture {
   useThreeDotDiff: boolean
 }
 
+const gitChildEnv = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  GIT_INDEX_FILE: undefined,
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_OBJECT_DIRECTORY: undefined,
+  GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_PREFIX: undefined,
+})
+
 const gitStdout = async (workspace: string, args: string[]): Promise<string> => {
-  const { stdout } = await execFileAsync('git', ['-C', workspace, ...args])
+  const { stdout } = await execFileAsync('git', ['-C', workspace, ...args], {
+    env: gitChildEnv(),
+  })
   return stdout.trim()
 }
 
@@ -261,6 +274,7 @@ const diffFromCapture = async (
   if (!capture.useThreeDotDiff) args.push(capture.diffHead)
   const { stdout } = await execFileAsync('git', args, {
     maxBuffer: 1024 * 1024 * 30,
+    env: gitChildEnv(),
   })
   return stdout
 }
@@ -273,6 +287,7 @@ export const getWideDiff = async (
 ): Promise<string> => {
   const { stdout } = await execFileAsync('git', buildContextDiffArgs(options), {
     maxBuffer: 1024 * 1024 * 30,
+    env: gitChildEnv(),
   })
   return stdout
 }

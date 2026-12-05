@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   buildContextDiffArgs,
+  captureReviewState,
   collectSchemaContext,
   extractCandidateIdentifiers,
   extractSignaturesFromSource,
@@ -351,5 +352,26 @@ describe('workspace scanning', () => {
     expect(packed.prompt).toContain('## Schema context')
     expect(packed.prompt).toContain('## Diff with 15 lines of context')
     expect(packed.prompt).not.toContain('return input')
+  })
+
+  it('captures the repository index instead of an inherited alternate index', async () => {
+    await write('src/consumer.ts', 'export const value = 1\n')
+    await git(workspace, ['init'])
+    await git(workspace, ['add', '.'])
+    const { stdout: expectedTree } = await execFileAsync(
+      'git',
+      ['-C', workspace, 'write-tree'],
+      { env: { ...process.env, GIT_INDEX_FILE: undefined } }
+    )
+
+    const previousIndex = process.env.GIT_INDEX_FILE
+    process.env.GIT_INDEX_FILE = join(workspace, 'alternate-index')
+    try {
+      const capture = await captureReviewState({ workspace })
+      expect(capture.scanTree).toBe(expectedTree.trim())
+    } finally {
+      if (previousIndex === undefined) delete process.env.GIT_INDEX_FILE
+      else process.env.GIT_INDEX_FILE = previousIndex
+    }
   })
 })
