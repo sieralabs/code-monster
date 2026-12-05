@@ -306,13 +306,34 @@ const filterOverrideEnvironment = async (
     `filter.${driver}.process=`,
     `filter.${driver}.required=false`,
   ])
-  const env: Record<string, string | undefined> = {
-    GIT_CONFIG_COUNT: keys.length > 0 ? String(keys.length) : undefined,
+  const preserved: Array<[string, string]> = []
+  const inheritedCount = Number.parseInt(process.env.GIT_CONFIG_COUNT ?? '', 10)
+  if (Number.isSafeInteger(inheritedCount) && inheritedCount > 0) {
+    for (let index = 0; index < inheritedCount; index += 1) {
+      const key = process.env[`GIT_CONFIG_KEY_${index}`]
+      const value = process.env[`GIT_CONFIG_VALUE_${index}`]
+      if (
+        key !== undefined &&
+        value !== undefined &&
+        !/^filter\..+\.(?:clean|smudge|process|required)$/i.test(key)
+      ) {
+        preserved.push([key, value])
+      }
+    }
   }
-  keys.forEach((value, index) => {
-    const separator = value.indexOf('=')
-    env[`GIT_CONFIG_KEY_${index}`] = value.slice(0, separator)
-    env[`GIT_CONFIG_VALUE_${index}`] = value.slice(separator + 1)
+  const entries = [
+    ...preserved,
+    ...keys.map((value): [string, string] => {
+      const separator = value.indexOf('=')
+      return [value.slice(0, separator), value.slice(separator + 1)]
+    }),
+  ]
+  const env: Record<string, string | undefined> = {
+    GIT_CONFIG_COUNT: entries.length > 0 ? String(entries.length) : undefined,
+  }
+  entries.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key
+    env[`GIT_CONFIG_VALUE_${index}`] = value
   })
   return env
 }
@@ -386,14 +407,14 @@ export const prepareFixWorktree = async (options: {
       baselineTree: reviewTree,
       capture: stagedCapture,
       cleanup: async () => {
-        await rm(worktree, { recursive: true, force: true }).catch(() => {})
-        await gitResult(workspace, ['worktree', 'prune'])
+        await gitResult(workspace, ['worktree', 'remove', '--force', worktree])
         await rm(parent, { recursive: true, force: true }).catch(() => {})
       },
     }
   } catch (error) {
-    await rm(worktree, { recursive: true, force: true }).catch(() => {})
-    await gitResult(workspace, ['worktree', 'prune']).catch(() => {})
+    await gitResult(workspace, ['worktree', 'remove', '--force', worktree]).catch(
+      () => {}
+    )
     await rm(parent, { recursive: true, force: true }).catch(() => {})
     throw error
   }
@@ -1037,7 +1058,7 @@ const ignoreFinding = async (
   reason: string
 ): Promise<void> => {
   const reasonTag = reason.replaceAll(',', ';').replaceAll('[', '(').replaceAll(']', ')')
-  await appendLesson(workspace, {
+  const lesson = {
     text: `In ${finding.file.replaceAll('\\', '/')}, ${finding.message} is a false positive; do not report it.`,
     tags: [
       'ignored-finding',
@@ -1045,7 +1066,10 @@ const ignoreFinding = async (
       `fingerprint:${findingFingerprint(finding)}`,
       `reason:${reasonTag}`,
     ],
-  })
+  }
+  const gitCommonDir = await gitOrThrow(workspace, ['rev-parse', '--git-common-dir'])
+  await appendLesson(resolve(workspace, gitCommonDir), lesson, 'monster-lessons.md')
+  await appendLesson(workspace, lesson)
 }
 
 /**

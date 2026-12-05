@@ -113,6 +113,24 @@ describe('judgeFindings', () => {
     expect(readLessonsFile(workspace)).toHaveLength(1)
   })
 
+  it('uses explicit trusted lessons even when repository lessons are disabled', () => {
+    const result = judgeFindings(
+      [
+        finding({
+          message: 'Unhandled promise rejection in generated client code',
+        }),
+      ],
+      {
+        lessons:
+          '- 2026-12-05: [false-positive] Unhandled promise rejection in generated client code; do not report it.',
+        useLessons: false,
+      }
+    )
+
+    expect(result.reportable).toEqual([])
+    expect(result.suppressed[0].reason).toBe('lesson-memory')
+  })
+
   it('does not suppress ordinary lessons that are not explicit false-positive guidance', () => {
     const result = judgeFindings([finding()], {
       lessons: '- Prefer narrow error types in new code.',

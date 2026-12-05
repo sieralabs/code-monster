@@ -12,6 +12,7 @@ import {
 } from './agents/specialists.js'
 import { MONSTER_CONFIG } from './config.js'
 import { packContext, type PackedContext } from './context-packer.js'
+import { readLessons } from './memory.js'
 import { runGatekeeper, type GatekeeperResult } from './gatekeeper.js'
 import { runRustRuntime, type RustRuntimeResult } from './runtime-rust.js'
 import { runRuntimeUIAudit } from './runtime-ui.js'
@@ -118,6 +119,13 @@ const dependencies = (
   runFixer,
   ...overrides,
 })
+
+const trustedLessonMemory = async (workspace: string) => {
+  const gitCommonDir = (
+    await execa('git', ['-C', workspace, 'rev-parse', '--git-common-dir'])
+  ).stdout.trim()
+  return readLessons(resolve(workspace, gitCommonDir), 'monster-lessons.md')
+}
 
 /**
  * Run the Code Monster pipeline in its token-saving order: local gates first,
@@ -280,10 +288,12 @@ ${JSON.stringify(runtimeEvidence, null, 2)}
     const specialists = await deps.runSpecialists(specialistContext, {
       uiAudit: runtime.ui,
     })
+    const trustedLessons = options.baseSha ? await trustedLessonMemory(workspace) : []
     const judge = deps.judgeFindings(specialists.findings, {
       workspace,
       packedContext: specialistContext,
       gatekeeper,
+      lessons: trustedLessons,
       useLessons: !options.baseSha,
     })
     const specialistErrors = [

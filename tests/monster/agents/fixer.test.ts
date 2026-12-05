@@ -189,6 +189,8 @@ esac
     const lessonsPath = join(workspace, '.ai-lessons.md')
     expect(existsSync(lessonsPath)).toBe(true)
     expect(readFileSync(lessonsPath, 'utf8')).toContain('safe calibration fixture')
+    const trustedLessonsPath = join(workspace, '.git', 'monster-lessons.md')
+    expect(readFileSync(trustedLessonsPath, 'utf8')).toContain('safe calibration fixture')
     const judged = judgeFindings([finding()], { workspace })
     expect(judged.reportable).toEqual([])
     expect(judged.suppressed[0].reason).toBe('lesson-memory')

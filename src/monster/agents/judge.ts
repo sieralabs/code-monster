@@ -383,15 +383,15 @@ export const judgeFindings = (
   const contextFiles = packedContext?.changedFiles?.map((file) => file.filePath)
   const contextLessons = packedContext?.lessons ?? []
   const validFiles = (options.validFiles ?? contextFiles)?.map(normalizePath)
-  const memoryLessons = (
-    options.useLessons === false
+  const memoryLessons = [
+    ...lessonLines(options.lessons),
+    ...(options.useLessons === false
       ? []
       : [
           ...lessonLines(contextLessons),
-          ...lessonLines(options.lessons),
           ...readLessonsFile(options.workspace ?? process.cwd()),
-        ]
-  ).filter(isSuppressionLesson)
+        ]),
+  ].filter(isSuppressionLesson)
   const candidates: Finding[] = []
 
   for (const rawFinding of input) {
