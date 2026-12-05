@@ -151,6 +151,35 @@ describe('judgeFindings', () => {
     expect(result.reportable).toHaveLength(1)
   })
 
+  it('does not suppress a correctness defect merely because it mentions a typo', () => {
+    const result = judgeFindings([
+      finding({
+        severity: 9,
+        message: 'A typo in user.id === user.id grants access to every account',
+      }),
+    ])
+
+    expect(result.reportable).toHaveLength(1)
+  })
+
+  it('does not treat negated ignore guidance as suppression memory', () => {
+    const result = judgeFindings([finding()], {
+      lessons: '- Do not ignore unhandled promise rejections.',
+    })
+
+    expect(result.reportable).toHaveLength(1)
+  })
+
+  it('retains distinct defects at the same source line', () => {
+    const result = judgeFindings([
+      finding({ message: 'Null user dereference crashes dashboard render' }),
+      finding({ message: 'Null account dereference crashes dashboard render' }),
+    ])
+
+    expect(result.reportable).toHaveLength(2)
+    expect(result.suppressed.map((entry) => entry.reason)).not.toContain('duplicate')
+  })
+
   it('reflects a failed gatekeeper result without inventing findings', () => {
     const result = judgeFindings([finding()], {
       gatekeeper: {

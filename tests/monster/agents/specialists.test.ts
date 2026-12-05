@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { generateObject } from 'ai'
@@ -181,5 +181,49 @@ describe('specialist agents', () => {
     expect(content[0].text).toContain('ReferenceError: broken is not defined')
     expect(content[1].type).toBe('image')
     expect(content[1].mediaType).toBe('image/png')
+  })
+
+  it('preserves an explicit media type for path-based vision input', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'monster-ui-media-'))
+    const screenshotPath = join(directory, 'screenshot.png')
+    writeFileSync(screenshotPath, Buffer.from('jpeg-bytes'))
+    mockGenerateObject.mockResolvedValue(objectResult([]) as never)
+
+    await runUIVisionSpecialist('packed context', {
+      uiImages: [{ path: screenshotPath, mediaType: 'image/jpeg' }],
+    })
+
+    const content = mockGenerateObject.mock.calls[0][0].messages?.[0].content
+    expect(content[1].type).toBe('image')
+    expect(content[1].mediaType).toBe('image/jpeg')
+  })
+
+  it('keeps distinct images that share a long prefix and length', async () => {
+    const first = `${'A'.repeat(64)}X`
+    const second = `${'A'.repeat(64)}Y`
+    mockGenerateObject.mockResolvedValue(objectResult([]) as never)
+
+    await runUIVisionSpecialist('packed context', {
+      uiImages: [{ data: first }, { data: second }],
+    })
+
+    const content = mockGenerateObject.mock.calls[0][0].messages?.[0].content
+    expect(content.filter((part) => part.type === 'image')).toHaveLength(2)
+  })
+
+  it('isolates image preparation failures in the UI specialist result', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'monster-ui-unreadable-'))
+    const screenshotPath = join(directory, 'desktop.png')
+    writeFileSync(screenshotPath, Buffer.from('png-image'))
+    chmodSync(screenshotPath, 0)
+
+    const result = await runUIVisionSpecialist('packed context', {
+      uiImages: [{ path: screenshotPath }],
+    })
+
+    expect(result.specialist).toBe('ui-vision')
+    expect(result.findings).toEqual([])
+    expect(result.error).toBeTruthy()
+    expect(mockGenerateObject).not.toHaveBeenCalled()
   })
 })

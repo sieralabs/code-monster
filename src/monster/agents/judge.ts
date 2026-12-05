@@ -76,8 +76,10 @@ export interface JudgeResult {
 }
 
 const NOISE_PATTERNS = [
-  /^\s*(nit|style)\b/i,
-  /\b(whitespace|typo|missing semicolon)\b/i,
+  /^\s*(nit|nitpick|style)\b/i,
+  /^\s*(?:minor\s+)?(?:whitespace|spelling)\s+(?:issue|inconsistency)\.?\s*$/i,
+  /^\s*typo in (?:a\s+)?comment\.?\s*$/i,
+  /^\s*missing semicolon(?:\s+at the end of (?:the\s+)?statement)?\.?\s*$/i,
   /\bformatting could be improved\b/i,
   /\bconsider adding (documentation|comments|tests)\b/i,
   /\bcould be (cleaner|more idiomatic|improved)\b/i,
@@ -176,21 +178,28 @@ const lessonLines = (
     .filter((line) => line.length > 0 && !line.startsWith('#'))
 }
 
+const SUPPRESSION_INSTRUCTION_PATTERN =
+  /\b(false[ -]positive|do not report|don't report|never report|stop reporting|suppress|ignore|not a bug)\b/gi
+
+const NEGATED_IGNORE_PATTERN =
+  /\b(?:do|does|did|should|must|can|could|would)?\s*not\s+ignore\b|\bdon['’]t\s+ignore\b|\bnever\s+ignore\b/i
+
 const isSuppressionLesson = (lesson: string): boolean => {
-  return /\b(false[ -]positive|do not report|don't report|ignore|not a bug|noise)\b/i.test(
-    lesson
-  )
+  if (/\b(false[ -]positive|not a bug)\b/i.test(lesson)) return true
+  if (
+    /\b(do not report|don't report|never report|stop reporting|suppress)\b/i.test(lesson)
+  ) {
+    return true
+  }
+  if (NEGATED_IGNORE_PATTERN.test(lesson)) return false
+
+  return /\bignore\b/i.test(lesson)
 }
 
 const matchesLesson = (finding: Finding, lesson: string): boolean => {
   const normalizedFinding = normalizeText(finding.message)
   const normalizedLesson = normalizeText(
-    lesson
-      .replace(/^(?:\[[^\]]+\]\s*)+/, '')
-      .replace(
-        /\b(false[ -]positive|do not report|don't report|ignore|not a bug|noise)\b/gi,
-        ''
-      )
+    lesson.replace(/^(?:\[[^\]]+\]\s*)+/, '').replace(SUPPRESSION_INSTRUCTION_PATTERN, '')
   )
 
   if (!normalizedFinding || !normalizedLesson) return false
@@ -212,6 +221,57 @@ const gatekeeperStatus = (gatekeeper: GatekeeperResult | undefined): boolean => 
   return gatekeeper?.passed ?? true
 }
 
+const GENERIC_FINDING_TOKENS = new Set([
+  'app',
+  'application',
+  'break',
+  'breaks',
+  'broken',
+  'bug',
+  'can',
+  'cause',
+  'causes',
+  'causing',
+  'code',
+  'crash',
+  'crashes',
+  'crashing',
+  'during',
+  'error',
+  'fail',
+  'fails',
+  'failure',
+  'incorrect',
+  'incorrectly',
+  'issue',
+  'may',
+  'might',
+  'problem',
+  'process',
+  'when',
+  'while',
+])
+
+const defectTokens = (text: string): Set<string> => {
+  return new Set(
+    [...tokenSet(text)].filter((token) => !GENERIC_FINDING_TOKENS.has(token))
+  )
+}
+
+const tokenDifference = (left: Set<string>, right: Set<string>): Set<string> => {
+  return new Set([...left].filter((token) => !right.has(token)))
+}
+
+const hasConflictingDefectTokens = (left: string, right: string): boolean => {
+  const leftTokens = defectTokens(left)
+  const rightTokens = defectTokens(right)
+
+  return (
+    tokenDifference(leftTokens, rightTokens).size > 0 &&
+    tokenDifference(rightTokens, leftTokens).size > 0
+  )
+}
+
 const betterDuplicate = (current: Finding, candidate: Finding): Finding => {
   if (candidate.severity !== current.severity) {
     return candidate.severity > current.severity ? candidate : current
@@ -231,10 +291,12 @@ const duplicateIndex = (findings: Finding[], candidate: Finding): number => {
       return false
     }
 
-    return (
-      normalizeText(existing.message) === normalizeText(candidate.message) ||
-      overlapSimilarity(existing.message, candidate.message) >= 0.75
-    )
+    if (normalizeText(existing.message) === normalizeText(candidate.message)) {
+      return true
+    }
+    if (hasConflictingDefectTokens(existing.message, candidate.message)) return false
+
+    return overlapSimilarity(existing.message, candidate.message) >= 0.75
   })
 }
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { extname, isAbsolute, resolve } from 'node:path'
 import { generateObject, type ImagePart } from 'ai'
@@ -224,13 +225,17 @@ const resolveImagePath = (path: string, baseDir?: string): string => {
   return resolve(baseDir ?? process.cwd(), path)
 }
 
-const imagePartFromPath = (path: string, baseDir?: string): ImagePart | null => {
+const imagePartFromPath = (
+  path: string,
+  baseDir?: string,
+  mediaType?: string
+): ImagePart | null => {
   const resolvedPath = resolveImagePath(path, baseDir)
   if (!existsSync(resolvedPath)) return null
   return {
     type: 'image',
     image: readFileSync(resolvedPath),
-    mediaType: mediaTypeForPath(resolvedPath),
+    mediaType: mediaType ?? mediaTypeForPath(resolvedPath),
   }
 }
 
@@ -249,7 +254,7 @@ export const toUIVisionImagePart = (input: UIVisionImage): ImagePart | null => {
   if (input.data != null) return imagePartFromData(input.data, mediaType)
   if (input.base64 != null) return imagePartFromData(input.base64, mediaType)
   if (input.url) return imagePartFromUrl(input.url, mediaType)
-  if (input.path) return imagePartFromPath(input.path)
+  if (input.path) return imagePartFromPath(input.path, undefined, input.mediaType)
 
   return null
 }
@@ -284,18 +289,29 @@ const resolveUIAudit = (
   return undefined
 }
 
+const digest = (data: string | Uint8Array): string => {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+const imagePathKey = (path: string): string => {
+  const resolvedPath = resolveImagePath(path)
+  if (!existsSync(resolvedPath)) return `path:${resolvedPath}`
+
+  return `path-content:${digest(readFileSync(resolvedPath))}`
+}
+
 const imageInputKey = (input: UIVisionImage): string => {
   if (typeof input === 'string') {
-    return input.length > 128 ? `${input.slice(0, 64)}:${input.length}` : input
+    if (input.startsWith('data:image/')) return `data:${digest(input)}`
+    if (/^https?:\/\//i.test(input)) return `url:${input}`
+    return imagePathKey(input)
   }
 
-  if (input.path) return `path:${input.path}`
+  if (input.path) return imagePathKey(input.path)
   if (input.url) return `url:${input.url}`
   const data = input.data ?? input.base64
-  if (typeof data === 'string') return `data:${data.slice(0, 64)}:${data.length}`
-  if (data) {
-    return `data-bytes:${Array.from(data.slice(0, 64)).join(',')}:${data.length}`
-  }
+  if (typeof data === 'string') return `data:${digest(data)}`
+  if (data) return `data-bytes:${digest(data)}`
   return JSON.stringify(input)
 }
 
@@ -427,13 +443,17 @@ export const runTypeScriptSpecialist = (
 
 export const runTsSpecialist = runTypeScriptSpecialist
 
-export const runUIVisionSpecialist = (
+export const runUIVisionSpecialist = async (
   context: PackedContextInput,
   options: SpecialistRunOptions = {}
 ): Promise<SpecialistResult> => {
-  const uiAudit = resolveUIAudit(context, options.uiAudit)
-  const images = uiImageParts(uiAudit, options.uiImages)
-  return runSpecialist('ui-vision', MODELS.vision, context, images, uiAudit)
+  try {
+    const uiAudit = resolveUIAudit(context, options.uiAudit)
+    const images = uiImageParts(uiAudit, options.uiImages)
+    return await runSpecialist('ui-vision', MODELS.vision, context, images, uiAudit)
+  } catch (error) {
+    return { specialist: 'ui-vision', findings: [], error: errorMessage(error) }
+  }
 }
 
 export const runUiVisionSpecialist = runUIVisionSpecialist
