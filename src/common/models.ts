@@ -5,13 +5,20 @@
  * each role has exactly one documented override that falls back to the base.
  *
  * Precedence per role (first non-empty value wins):
- *   review + /shippie mention : SHIPPIE_MODEL                                          → sonnet
+ *   review + /shippie mention : override > MONSTER_API_KEY (BYOK) > SHIPPIE_MODEL → sonnet
  *   qa lead + healer          : SHIPPIE_QA_MODEL        → SHIPPIE_MODEL                 → opus
  *   qa per-flow drivers       : SHIPPIE_QA_DRIVER_MODEL → SHIPPIE_QA_MODEL → SHIPPIE_MODEL → sonnet
  *
  * The `override` argument is the workflow payload's `model` (highest precedence —
  * back-compat with `flue run <wf> --payload '{"model":"..."}'`).
+ *
+ * A configured Monster key (`MONSTER_API_KEY`) wins over `SHIPPIE_MODEL` for the
+ * review role: setting your own key means you want Code Monster to review with
+ * your endpoint. Resolving a Monster specifier registers the `monster` provider
+ * (see `../monster/provider`) so the specifier resolves at call time.
  */
+import { monsterModelSpecifier } from '../monster/provider.js'
+
 type Env = Record<string, string | undefined>
 
 /** General / cost-tier default: review, the QA per-flow drivers, and the mention agent. */
@@ -24,8 +31,11 @@ const firstSet = (...vals: (string | undefined)[]): string | undefined =>
   vals.find((v) => v !== undefined && v !== '')
 
 /** Model for the review agent and the `/shippie` mention agent. */
-export const resolveModel = (env: Env, override?: string): string =>
-  firstSet(override, env.SHIPPIE_MODEL) ?? DEFAULT_MODEL
+export const resolveModel = (env: Env, override?: string): string => {
+  const explicit = firstSet(override)
+  if (explicit) return explicit
+  return monsterModelSpecifier(env) ?? firstSet(env.SHIPPIE_MODEL) ?? DEFAULT_MODEL
+}
 
 /** Model for the QA lead + healer — the judgment tier. Inherits `SHIPPIE_MODEL`. */
 export const resolveQaLeadModel = (env: Env, override?: string): string =>

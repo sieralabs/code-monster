@@ -14,6 +14,37 @@ describe('resolveModel (review + mention)', () => {
     expect(resolveModel({ SHIPPIE_MODEL: 'x/y' }, 'over/ride')).toBe('over/ride')
     expect(resolveModel({ SHIPPIE_MODEL: '' })).toBe(DEFAULT_MODEL) // empty env is treated as unset
   })
+
+  it('uses the Monster BYOK provider when MONSTER_API_KEY is set', () => {
+    expect(resolveModel({ MONSTER_API_KEY: 'k' })).toBe('monster/deepseek-chat')
+    expect(
+      resolveModel({
+        MONSTER_API_KEY: 'k',
+        MONSTER_MODEL_FAST: 'deepseek/deepseek-v4.1-flash-1017-free',
+      })
+    ).toBe('monster/deepseek/deepseek-v4.1-flash-1017-free')
+    // A custom base URL does not change the specifier (it is the registration).
+    expect(
+      resolveModel({
+        MONSTER_API_KEY: 'k',
+        MONSTER_BASE_URL: 'https://api.tokenrouter.com/v1',
+      })
+    ).toBe('monster/deepseek-chat')
+  })
+
+  it('precedence: override > MONSTER_API_KEY > SHIPPIE_MODEL > default', () => {
+    // Monster wins over SHIPPIE_MODEL.
+    expect(resolveModel({ MONSTER_API_KEY: 'k', SHIPPIE_MODEL: 'x/y' })).toBe(
+      'monster/deepseek-chat'
+    )
+    // An explicit override still wins over Monster.
+    expect(
+      resolveModel({ MONSTER_API_KEY: 'k', SHIPPIE_MODEL: 'x/y' }, 'over/ride')
+    ).toBe('over/ride')
+    // An empty Monster key is treated as unset.
+    expect(resolveModel({ MONSTER_API_KEY: '' })).toBe(DEFAULT_MODEL)
+    expect(resolveModel({ MONSTER_API_KEY: '', SHIPPIE_MODEL: 'x/y' })).toBe('x/y')
+  })
 })
 
 describe('resolveQaLeadModel (qa lead + healer)', () => {
