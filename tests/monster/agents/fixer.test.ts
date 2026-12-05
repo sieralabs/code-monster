@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { runFixer } from '../../../src/monster/agents/fixer'
+import { filesChangedByPatch, runFixer } from '../../../src/monster/agents/fixer'
 import { judgeFindings } from '../../../src/monster/agents/judge'
 import type { Finding } from '../../../src/monster/agents/schema'
 import type { GatekeeperResult } from '../../../src/monster/gatekeeper'
@@ -94,6 +94,28 @@ const unifiedPatch = `diff --git a/src/index.ts b/src/index.ts
 -export const value = 'bug'
 +export const value = 'fixed'
 `
+
+describe('filesChangedByPatch', () => {
+  it('preserves real paths that start with diff prefixes', () => {
+    const patch = `diff --git a/a/run.sh b/a/run.sh
+old mode 100644
+new mode 100755
+`
+
+    expect(filesChangedByPatch(patch)).toEqual(['a/run.sh'])
+  })
+
+  it('parses timestamped traditional patch headers', () => {
+    const patch = `--- a/src/index.ts\t2026-12-05 13:00:00
++++ b/src/index.ts\t2026-12-05 13:01:00
+@@ -1 +1 @@
+-old
++new
+`
+
+    expect(filesChangedByPatch(patch)).toEqual(['src/index.ts'])
+  })
+})
 
 describe('runFixer', () => {
   it('verifies patches in a worktree without modifying the original workspace', async () => {
