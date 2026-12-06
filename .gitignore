@@ -43,3 +43,6 @@ cdk.context.json
 .env.monster
 
 .git-credentials
+
+# Monster API server client key (secret, never commit)
+api-key
