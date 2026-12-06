@@ -51,6 +51,14 @@ tree):
 Limits: at most 200 files, 4 MB request body. File paths must be relative and
 may not contain `..`, absolute paths, or `.git/` internals.
 
+For requests containing TypeScript files but no `tsconfig.json`, the server
+synthesizes a minimal `noEmit` tsconfig so the gatekeeper can type-check the
+submission (a client-provided `tsconfig.json` always wins). Requests whose code
+does not compile/lint cleanly are not sent to the model: they come back as
+`status: "gatekeeper-blocked"` with the tool failures in
+`gatekeeper.failureSummary` — the pipeline's fail-fast design, which saves
+tokens and tells the agent exactly what to fix.
+
 Example:
 
 ```bash
