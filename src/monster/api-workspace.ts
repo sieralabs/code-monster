@@ -1,4 +1,5 @@
 import { execa } from 'execa'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
@@ -107,6 +108,43 @@ const initWorkspace = async (parent: string): Promise<string> => {
 const totalBytes = (files: readonly ReviewFile[]): number =>
   files.reduce((sum, file) => sum + byteLength(file.content), 0)
 
+const TYPESCRIPT_EXTENSIONS = /\.(?:m|c)?tsx?$/i
+
+/**
+ * The gatekeeper runs `tsc --noEmit` against the workspace, which requires a
+ * tsconfig.json (without one, tsc prints usage help and fails). Repos reviewed
+ * by the CLI bring their own; API workspaces get this minimal default so the
+ * gatekeeper can actually type-check the submitted TypeScript. A tsconfig
+ * submitted by the client always wins.
+ */
+export const DEFAULT_TSCONFIG = JSON.stringify(
+  {
+    compilerOptions: {
+      noEmit: true,
+      target: 'es2022',
+      module: 'esnext',
+      moduleResolution: 'bundler',
+      skipLibCheck: true,
+      esModuleInterop: true,
+      resolveJsonModule: true,
+    },
+  },
+  null,
+  2
+)
+
+const ensureDefaultTsconfig = async (
+  workspace: string,
+  request: ReviewRequest
+): Promise<void> => {
+  if (existsSync(join(workspace, 'tsconfig.json'))) return
+  const hasTypeScript = request.files
+    ? request.files.some((file) => TYPESCRIPT_EXTENSIONS.test(file.path))
+    : true
+  if (!hasTypeScript) return
+  await writeFile(join(workspace, 'tsconfig.json'), `${DEFAULT_TSCONFIG}\n`, 'utf8')
+}
+
 /**
  * Materialize an API review request into a throwaway git workspace whose
  * staged changes are exactly the submitted files (or the applied diff), which
@@ -159,6 +197,8 @@ export const materializeReviewWorkspace = async (
     } else {
       throw new RequestValidationError('Request must contain "files" or "diff"')
     }
+
+    await ensureDefaultTsconfig(workspace, request)
 
     await git(workspace, ['add', '-A'])
 

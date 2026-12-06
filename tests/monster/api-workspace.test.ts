@@ -69,6 +69,7 @@ describe('materializeReviewWorkspace', () => {
     expect(stagedFiles(materialized.workspace).sort()).toEqual([
       'docs/readme.md',
       'src/main.ts',
+      'tsconfig.json',
     ])
   })
 
@@ -85,7 +86,7 @@ describe('materializeReviewWorkspace', () => {
     ].join('\n')
     const materialized = await materialize({ diff })
     expect(existsSync(join(materialized.workspace, 'lib/util.ts'))).toBe(true)
-    expect(stagedFiles(materialized.workspace)).toEqual(['lib/util.ts'])
+    expect(stagedFiles(materialized.workspace)).toEqual(['lib/util.ts', 'tsconfig.json'])
   })
 
   it('rejects a diff that does not apply to an empty tree', async () => {
@@ -114,6 +115,34 @@ describe('materializeReviewWorkspace', () => {
         files: [{ path: 'big.ts', content: 'a'.repeat(3 * 1024 * 1024) }],
       })
     ).rejects.toThrow(RequestValidationError)
+  })
+
+  it('synthesizes a default tsconfig for TypeScript files', async () => {
+    const materialized = await materialize({
+      files: [{ path: 'src/a.ts', content: 'export const a = 1\n' }],
+    })
+    const tsconfig = JSON.parse(
+      readFileSync(join(materialized.workspace, 'tsconfig.json'), 'utf8')
+    )
+    expect(tsconfig.compilerOptions.noEmit).toBe(true)
+    expect(stagedFiles(materialized.workspace)).toContain('tsconfig.json')
+  })
+
+  it('keeps a client-provided tsconfig and skips it for non-TypeScript requests', async () => {
+    const withOwn = await materialize({
+      files: [
+        { path: 'a.ts', content: 'export const a = 1\n' },
+        { path: 'tsconfig.json', content: '{"compilerOptions":{"noEmit":true}}' },
+      ],
+    })
+    expect(readFileSync(join(withOwn.workspace, 'tsconfig.json'), 'utf8')).toBe(
+      '{"compilerOptions":{"noEmit":true}}'
+    )
+
+    const noTs = await materialize({
+      files: [{ path: 'main.py', content: 'print(1)\n' }],
+    })
+    expect(existsSync(join(noTs.workspace, 'tsconfig.json'))).toBe(false)
   })
 
   it('cleans up on validation failure', async () => {
