@@ -20,6 +20,7 @@ export const DEFAULT_HOST = '127.0.0.1'
 export const DEFAULT_PORT = 3105
 export const DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
 export const DEFAULT_MAX_CONCURRENCY = 2
+export const DEFAULT_UPLOAD_TIMEOUT_MS = 30_000
 
 export interface ApiFinding {
   path: string
@@ -48,6 +49,7 @@ export interface ApiServerOptions {
   port?: number
   maxBodyBytes?: number
   maxConcurrency?: number
+  uploadTimeoutMs?: number
   logger?: (line: string) => void
 }
 
@@ -131,13 +133,36 @@ export const runMonsterReview: RunReview = async (request) => {
 
 const DRAIN_CAP_BYTES = 64 * 1024 * 1024
 
-const readBody = (request: IncomingMessage, maxBodyBytes: number): Promise<Buffer> =>
+class ClientDisconnectedError extends Error {
+  constructor() {
+    super('Client disconnected')
+    this.name = 'ClientDisconnectedError'
+  }
+}
+
+const readBody = (
+  request: IncomingMessage,
+  maxBodyBytes: number,
+  timeoutMs: number
+): Promise<Buffer> =>
   new Promise((resolveBody, rejectBody) => {
     const chunks: Buffer[] = []
     let size = 0
     let overflowing = false
     let drained = 0
-    request.on('data', (chunk: Buffer) => {
+    let settled = false
+    const settle = (callback: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      request.off('data', onData)
+      request.off('end', onEnd)
+      request.off('error', onError)
+      request.off('aborted', onAborted)
+      request.off('close', onClose)
+      callback()
+    }
+    const onData = (chunk: Buffer): void => {
       if (overflowing) {
         // Keep consuming so the client can read the error response, up to a
         // generous cap; beyond that the socket is dropped.
@@ -148,19 +173,35 @@ const readBody = (request: IncomingMessage, maxBodyBytes: number): Promise<Buffe
       size += chunk.length
       if (size > maxBodyBytes) {
         overflowing = true
-        rejectBody(
-          new RequestValidationError(`Request body exceeds ${maxBodyBytes} bytes`, 413)
+        settle(() =>
+          rejectBody(
+            new RequestValidationError(`Request body exceeds ${maxBodyBytes} bytes`, 413)
+          )
         )
+        request.resume()
       } else {
         chunks.push(chunk)
       }
-    })
-    request.on('end', () => {
-      if (!overflowing) resolveBody(Buffer.concat(chunks))
-    })
-    request.on('error', (error) => {
-      if (!overflowing) rejectBody(error)
-    })
+    }
+    const onEnd = (): void => {
+      if (!overflowing) settle(() => resolveBody(Buffer.concat(chunks)))
+    }
+    const onError = (error: Error): void => settle(() => rejectBody(error))
+    const onAborted = (): void => settle(() => rejectBody(new ClientDisconnectedError()))
+    const onClose = (): void => {
+      if (!request.complete) settle(() => rejectBody(new ClientDisconnectedError()))
+    }
+    const timeout = setTimeout(() => {
+      settle(() =>
+        rejectBody(new RequestValidationError('Request body upload timed out', 408))
+      )
+      request.resume()
+    }, timeoutMs)
+    request.on('data', onData)
+    request.on('end', onEnd)
+    request.on('error', onError)
+    request.on('aborted', onAborted)
+    request.on('close', onClose)
   })
 
 const sendJson = (
@@ -184,6 +225,7 @@ export const createApiServer = (options: ApiServerOptions): Server => {
     runReview = runMonsterReview,
     maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
     maxConcurrency = DEFAULT_MAX_CONCURRENCY,
+    uploadTimeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
     logger = (line: string) => {
       console.log(line)
     },
@@ -258,9 +300,37 @@ export const createApiServer = (options: ApiServerOptions): Server => {
     }
 
     inFlight += 1
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      inFlight -= 1
+    }
+    let clientDisconnected = false
+    const markDisconnected = (): void => {
+      clientDisconnected = true
+      release()
+    }
+    request.once('aborted', markDisconnected)
+    request.once('close', () => {
+      if (!request.complete) markDisconnected()
+    })
+    response.once('close', () => {
+      if (!response.writableEnded) markDisconnected()
+    })
+    const send = (
+      status: number,
+      payload: unknown,
+      headers?: Record<string, string>
+    ): void => {
+      if (!clientDisconnected && !response.destroyed && !response.writableEnded) {
+        sendJson(response, status, payload, headers)
+      }
+      done(status)
+    }
     ;(async () => {
       try {
-        const body = await readBody(request, maxBodyBytes)
+        const body = await readBody(request, maxBodyBytes, uploadTimeoutMs)
         let parsed: unknown
         try {
           parsed = JSON.parse(body.toString('utf8'))
@@ -276,20 +346,21 @@ export const createApiServer = (options: ApiServerOptions): Server => {
           )
         }
         const review = await runReview(parsedRequest.data)
-        sendJson(response, 200, review)
-        done(200)
+        send(200, review)
       } catch (error) {
+        if (error instanceof ClientDisconnectedError || clientDisconnected) {
+          done(499)
+          return
+        }
         if (error instanceof RequestValidationError) {
-          sendJson(response, error.status, { error: error.message })
-          done(error.status)
+          send(error.status, { error: error.message })
           return
         }
         const message = error instanceof Error ? error.message : String(error)
         logger(logLine('error', 'review failed', { message }))
-        sendJson(response, 500, { error: 'internal server error' })
-        done(500)
+        send(500, { error: 'internal server error' })
       } finally {
-        inFlight -= 1
+        release()
       }
     })()
   })

@@ -195,4 +195,68 @@ describe('runPipeline', () => {
     expect(runSpecialists).not.toHaveBeenCalled()
     expect(result.reportable).toEqual([])
   })
+
+  it('passes outputDir to the UI audit and cleans the bundle after Judge consumption', async () => {
+    const outputDir = join(tmpdir(), 'pipeline-ui-output')
+    const order: string[] = []
+    const cleanup = vi.fn(async () => {
+      order.push('cleanup')
+    })
+    const audit = { ...uiAudit(), cleanup }
+
+    await runPipeline({
+      workspace: workspace(),
+      outputDir,
+      deps: {
+        sandboxSupported: () => true,
+        runGatekeeper: async () => gatekeeper(),
+        packContext: async () => packedContext(),
+        runRuntimeUIAudit: async (options) => {
+          expect(options.outputDir).toBe(outputDir)
+          order.push('runtime-ui')
+          return audit
+        },
+        runRustRuntime: async () => rustRuntime(),
+        runSpecialists: async () => {
+          order.push('specialists')
+          return specialistResult([])
+        },
+        judgeFindings: () => {
+          order.push('judge')
+          return judgeFindings([], {
+            workspace: outputDir,
+            packedContext: packedContext(),
+            gatekeeper: gatekeeper(),
+            lessons: [],
+            useLessons: true,
+          })
+        },
+      },
+    })
+
+    expect(order).toEqual(['runtime-ui', 'specialists', 'judge', 'cleanup'])
+    expect(cleanup).toHaveBeenCalledOnce()
+  })
+
+  it('marks a required UI audit failure as incomplete', async () => {
+    const result = await runPipeline({
+      workspace: workspace(),
+      deps: {
+        sandboxSupported: () => true,
+        runGatekeeper: async () => gatekeeper(),
+        packContext: async () => packedContext(),
+        runRuntimeUIAudit: async () => {
+          throw new Error('browser failed to start')
+        },
+        runRustRuntime: async () => rustRuntime(),
+        runSpecialists: async () => specialistResult([]),
+        judgeFindings: (input, options) => judgeFindings(input, options),
+      },
+    })
+
+    expect(result.status).toBe('incomplete')
+    expect(result.runtime?.errors).toEqual([
+      { stage: 'runtime-ui', error: 'browser failed to start' },
+    ])
+  })
 })

@@ -47,9 +47,14 @@ describe('validateFilePath', () => {
   it('rejects traversal and escapes', () => {
     expect(() => validateFilePath('../outside.txt')).toThrow(RequestValidationError)
     expect(() => validateFilePath('a/../../outside.txt')).toThrow(RequestValidationError)
+    expect(() => validateFilePath('a/./outside.txt')).toThrow(RequestValidationError)
     expect(() => validateFilePath('/etc/passwd')).toThrow(RequestValidationError)
     expect(() => validateFilePath('C:/evil.txt')).toThrow(RequestValidationError)
     expect(() => validateFilePath('.git/config')).toThrow(RequestValidationError)
+    expect(() => validateFilePath('src/.GIT/config')).toThrow(RequestValidationError)
+    expect(() => validateFilePath('src/.git/hooks/pre-commit')).toThrow(
+      RequestValidationError
+    )
     expect(() => validateFilePath('')).toThrow(RequestValidationError)
     expect(() => validateFilePath('bad\npath.txt')).toThrow(RequestValidationError)
     expect(() => validateFilePath('a//b.txt')).toThrow(RequestValidationError)
@@ -143,6 +148,85 @@ describe('materializeReviewWorkspace', () => {
       files: [{ path: 'main.py', content: 'print(1)\n' }],
     })
     expect(existsSync(join(noTs.workspace, 'tsconfig.json'))).toBe(false)
+  })
+
+  it('force-stages explicitly submitted files even when ignored', async () => {
+    const materialized = await materialize({
+      files: [
+        { path: '.gitignore', content: 'ignored.txt\n' },
+        { path: 'ignored.txt', content: 'submitted\n' },
+      ],
+    })
+    expect(stagedFiles(materialized.workspace).sort()).toEqual([
+      '.gitignore',
+      'ignored.txt',
+    ])
+  })
+
+  it('does not synthesize tsconfig for a Python-only unified diff', async () => {
+    const diff = [
+      '--- /dev/null',
+      '+++ script.py',
+      '@@ -0,0 +1 @@',
+      '+print(1)',
+      '',
+    ].join('\n')
+    const materialized = await materialize({ diff })
+    expect(existsSync(join(materialized.workspace, 'script.py'))).toBe(true)
+    expect(existsSync(join(materialized.workspace, 'tsconfig.json'))).toBe(false)
+    expect(stagedFiles(materialized.workspace)).toEqual(['script.py'])
+  })
+
+  it('applies plain unified diffs without stripping the first path component', async () => {
+    const diff = [
+      '--- /dev/null',
+      '+++ src/standalone.js',
+      '@@ -0,0 +1 @@',
+      '+console.log(1)',
+      '',
+    ].join('\n')
+    const materialized = await materialize({ diff })
+    expect(existsSync(join(materialized.workspace, 'src/standalone.js'))).toBe(true)
+    expect(existsSync(join(materialized.workspace, 'standalone.js'))).toBe(false)
+    expect(stagedFiles(materialized.workspace)).toEqual(['src/standalone.js'])
+  })
+
+  it('does not use attacker-controlled git configuration', async () => {
+    const previousGlobalConfig = process.env.GIT_CONFIG_GLOBAL
+    process.env.GIT_CONFIG_GLOBAL = join(tmpdir(), 'does-not-exist-gitconfig')
+    try {
+      const materialized = await materialize({
+        files: [{ path: 'safe.txt', content: 'safe\n' }],
+      })
+      expect(stagedFiles(materialized.workspace)).toEqual(['safe.txt'])
+    } finally {
+      if (previousGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL
+      else process.env.GIT_CONFIG_GLOBAL = previousGlobalConfig
+    }
+  })
+
+  it('rejects diffs that create symlinks', async () => {
+    const diff = [
+      'diff --git a/link b/link',
+      'new file mode 120000',
+      '--- /dev/null',
+      '+++ b/link',
+      '@@ -0,0 +1 @@',
+      '+outside',
+      '',
+    ].join('\n')
+    await expect(materialize({ diff })).rejects.toThrow(RequestValidationError)
+  })
+
+  it('does not write through a submitted symlink path', async () => {
+    await expect(
+      materialize({
+        files: [
+          { path: 'link', content: 'not a directory\n' },
+          { path: 'link/child.ts', content: 'export const child = 1\n' },
+        ],
+      })
+    ).rejects.toThrow(RequestValidationError)
   })
 
   it('cleans up on validation failure', async () => {

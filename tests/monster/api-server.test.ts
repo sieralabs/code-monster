@@ -1,4 +1,5 @@
 import type { AddressInfo } from 'node:net'
+import { createConnection } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import {
   createApiServer,
@@ -172,6 +173,16 @@ describe('createApiServer', () => {
     expect(status).toBe(401)
   })
 
+  it('rejects a malformed bearer header with 401', async () => {
+    const { status } = await post(
+      baseUrl,
+      '/review',
+      { files: [{ path: 'a.ts', content: 'x' }] },
+      { authorization: 'Basic not-a-bearer-token' }
+    )
+    expect(status).toBe(401)
+  })
+
   it('returns findings for a valid request', async () => {
     const { status, body } = await post(
       baseUrl,
@@ -235,6 +246,41 @@ describe('createApiServer', () => {
       { authorization: `Bearer ${API_KEY}` }
     )
     expect(status).toBe(413)
+  })
+
+  it('releases the concurrency slot when an upload times out', async () => {
+    const timeoutUrl = await startServer({
+      maxConcurrency: 1,
+      uploadTimeoutMs: 20,
+    })
+    const timeoutAddress = new URL(timeoutUrl)
+    const socket = createConnection({
+      host: timeoutAddress.hostname,
+      port: Number(timeoutAddress.port),
+    })
+    await new Promise<void>((resolveConnect, rejectConnect) => {
+      socket.once('connect', resolveConnect)
+      socket.once('error', rejectConnect)
+    })
+    const response = new Promise<string>((resolveResponse, rejectResponse) => {
+      socket.once('data', (data) => resolveResponse(data.toString()))
+      socket.once('error', rejectResponse)
+    })
+    socket.write(
+      `POST /review HTTP/1.1\r\nHost: ${timeoutAddress.host}\r\n` +
+        `Authorization: Bearer ${API_KEY}\r\nContent-Type: application/json\r\n` +
+        'Content-Length: 1\r\nConnection: close\r\n\r\n'
+    )
+    expect(await response).toMatch(/^HTTP\/1\.1 408/)
+    socket.destroy()
+
+    const next = await post(
+      timeoutUrl,
+      '/review',
+      { files: [{ path: 'a.ts', content: 'x' }] },
+      { authorization: `Bearer ${API_KEY}` }
+    )
+    expect(next.status).toBe(200)
   })
 
   it('returns 503 when concurrency is exhausted', async () => {

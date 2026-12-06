@@ -1,8 +1,8 @@
 import { execa } from 'execa'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 
 export const MAX_FILES = 200
@@ -43,8 +43,8 @@ export class RequestValidationError extends Error {
 
 /**
  * Reject paths that could escape the throwaway review workspace or corrupt its
- * git state: absolute paths, `..` segments, control characters, and `.git`
- * internals.
+ * git state: absolute paths, `..`/`.` segments, control characters, and `.git`
+ * internals at any depth.
  */
 export const validateFilePath = (rawPath: string): string => {
   if (rawPath.length === 0) throw new RequestValidationError('File path is empty')
@@ -66,7 +66,10 @@ export const validateFilePath = (rawPath: string): string => {
   if (segments.some((segment) => segment === '..')) {
     throw new RequestValidationError(`File path must not contain '..': ${rawPath}`)
   }
-  if (segments[0] === '.git') {
+  if (segments.some((segment) => segment === '.')) {
+    throw new RequestValidationError(`File path must not contain '.': ${rawPath}`)
+  }
+  if (segments.some((segment) => segment.toLowerCase() === '.git')) {
     throw new RequestValidationError(`File path must not be inside .git: ${rawPath}`)
   }
   if (segments.includes('')) {
@@ -80,19 +83,19 @@ export const validateFilePath = (rawPath: string): string => {
 export const byteLength = (text: string): number => Buffer.byteLength(text, 'utf8')
 
 const gitEnv = (): NodeJS.ProcessEnv => {
-  const env = { ...process.env }
-  delete env.GIT_INDEX_FILE
-  delete env.GIT_DIR
-  delete env.GIT_WORK_TREE
-  delete env.GIT_COMMON_DIR
-  delete env.GIT_OBJECT_DIRECTORY
-  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES
-  delete env.GIT_PREFIX
-  return env
+  return {
+    PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    LANG: 'C',
+    LC_ALL: 'C',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_NOSYSTEM: '1',
+  }
 }
 
 const git = (workspace: string, args: string[]) =>
-  execa('git', ['-C', workspace, ...args], { env: gitEnv() })
+  execa('git', ['-c', 'core.fsmonitor=false', '-C', workspace, ...args], {
+    env: gitEnv(),
+  })
 
 const initWorkspace = async (parent: string): Promise<string> => {
   const workspace = join(parent, 'repo')
@@ -110,13 +113,6 @@ const totalBytes = (files: readonly ReviewFile[]): number =>
 
 const TYPESCRIPT_EXTENSIONS = /\.(?:m|c)?tsx?$/i
 
-/**
- * The gatekeeper runs `tsc --noEmit` against the workspace, which requires a
- * tsconfig.json (without one, tsc prints usage help and fails). Repos reviewed
- * by the CLI bring their own; API workspaces get this minimal default so the
- * gatekeeper can actually type-check the submitted TypeScript. A tsconfig
- * submitted by the client always wins.
- */
 export const DEFAULT_TSCONFIG = JSON.stringify(
   {
     compilerOptions: {
@@ -133,23 +129,103 @@ export const DEFAULT_TSCONFIG = JSON.stringify(
   2
 )
 
-const ensureDefaultTsconfig = async (
-  workspace: string,
-  request: ReviewRequest
-): Promise<void> => {
-  if (existsSync(join(workspace, 'tsconfig.json'))) return
-  const hasTypeScript = request.files
-    ? request.files.some((file) => TYPESCRIPT_EXTENSIONS.test(file.path))
-    : true
-  if (!hasTypeScript) return
-  await writeFile(join(workspace, 'tsconfig.json'), `${DEFAULT_TSCONFIG}\n`, 'utf8')
+const assertSafeTarget = async (workspace: string, target: string): Promise<void> => {
+  const relativePath = relative(workspace, target)
+  const parts = relativePath.split(sep).filter(Boolean)
+  let current = workspace
+  for (const part of parts) {
+    current = join(current, part)
+    try {
+      const stat = await lstat(current)
+      if (stat.isSymbolicLink()) {
+        throw new RequestValidationError(`File path traverses a symlink: ${relativePath}`)
+      }
+      if (current !== target && !stat.isDirectory()) {
+        throw new RequestValidationError(
+          `File path traverses a non-directory: ${relativePath}`
+        )
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (current !== target) await mkdir(current)
+    }
+  }
 }
 
-/**
- * Materialize an API review request into a throwaway git workspace whose
- * staged changes are exactly the submitted files (or the applied diff), which
- * is the input shape the existing review pipeline expects.
- */
+const walkWorkspaceFiles = async (workspace: string): Promise<string[]> => {
+  const paths: string[] = []
+  const visit = async (directory: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (directory === workspace && entry.name === '.git') continue
+      const absolutePath = join(directory, entry.name)
+      const stat = await lstat(absolutePath)
+      if (stat.isSymbolicLink()) {
+        throw new RequestValidationError(
+          `Diff must not create symlinks: ${relative(workspace, absolutePath)}`
+        )
+      }
+      if (stat.isDirectory()) await visit(absolutePath)
+      else paths.push(relative(workspace, absolutePath).split(sep).join('/'))
+    }
+  }
+  await visit(workspace)
+  return paths
+}
+
+const parseDiffHeaderPath = (raw: string, gitPatch: boolean): string | undefined => {
+  const path = raw.split('\t', 1)[0].trim()
+  if (path === '/dev/null') return undefined
+  if (!gitPatch) return validateFilePath(path)
+  if (!path.startsWith('a/') && !path.startsWith('b/')) {
+    throw new RequestValidationError(`Git diff path must use an a/ or b/ prefix: ${path}`)
+  }
+  return validateFilePath(path.slice(2))
+}
+
+const diffPaths = (diff: string): { paths: string[]; gitPatch: boolean } => {
+  const paths: string[] = []
+  const gitHeaders: Array<[string, string]> = []
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const match = /^diff --git (a\/.*?) (b\/.*)$/.exec(line)
+      if (!match) throw new RequestValidationError(`Malformed git diff header: ${line}`)
+      gitHeaders.push([match[1], match[2]])
+      continue
+    }
+    if (!line.startsWith('+++ ') && !line.startsWith('--- ')) continue
+    const path = parseDiffHeaderPath(line.slice(4), gitHeaders.length > 0)
+    if (path) paths.push(path)
+  }
+  for (const [from, to] of gitHeaders) {
+    const fromPath = parseDiffHeaderPath(from, true)
+    const toPath = parseDiffHeaderPath(to, true)
+    if (fromPath) paths.push(fromPath)
+    if (toPath) paths.push(toPath)
+  }
+  return { paths, gitPatch: gitHeaders.length > 0 }
+}
+
+const rejectDiffSymlinkEntries = (diff: string): void => {
+  if (/(?:new file mode|new mode) 120000\b/.test(diff)) {
+    throw new RequestValidationError('Diff must not create symlinks')
+  }
+}
+
+const ensureDefaultTsconfig = async (
+  workspace: string,
+  request: ReviewRequest,
+  changedPaths?: readonly string[]
+): Promise<void> => {
+  if (existsSync(join(workspace, 'tsconfig.json'))) return
+  const paths = request.files
+    ? request.files.map((file) => file.path)
+    : (changedPaths ?? [])
+  if (!paths.some((path) => TYPESCRIPT_EXTENSIONS.test(path))) return
+  const target = join(workspace, 'tsconfig.json')
+  await assertSafeTarget(workspace, target)
+  await writeFile(target, `${DEFAULT_TSCONFIG}\n`, 'utf8')
+}
+
 export const materializeReviewWorkspace = async (
   request: ReviewRequest
 ): Promise<MaterializedWorkspace> => {
@@ -157,6 +233,7 @@ export const materializeReviewWorkspace = async (
   let workspace: string | undefined
   try {
     workspace = await initWorkspace(parent)
+    let changedPaths: string[] | undefined
 
     if (request.files) {
       if (request.diff) {
@@ -176,16 +253,27 @@ export const materializeReviewWorkspace = async (
             `File path escapes the workspace: ${file.path}`
           )
         }
-        await mkdir(dirname(target), { recursive: true })
+        await assertSafeTarget(workspace, target)
         await writeFile(target, file.content, 'utf8')
       }
     } else if (request.diff) {
       if (byteLength(request.diff) > MAX_DIFF_BYTES) {
         throw new RequestValidationError(`Diff exceeds ${MAX_DIFF_BYTES} bytes`)
       }
+      rejectDiffSymlinkEntries(request.diff)
+      const parsedDiff = diffPaths(request.diff)
       const apply = await execa(
         'git',
-        ['-C', workspace, 'apply', '--whitespace=nowarn', '-'],
+        [
+          '-c',
+          'core.fsmonitor=false',
+          '-C',
+          workspace,
+          'apply',
+          ...(parsedDiff.gitPatch ? ['-p1'] : ['-p0']),
+          '--whitespace=nowarn',
+          '-',
+        ],
         { env: gitEnv(), input: request.diff, reject: false }
       )
       if (apply.failed) {
@@ -194,13 +282,13 @@ export const materializeReviewWorkspace = async (
           `Diff could not be applied to an empty tree: ${detail ?? 'unknown error'}`
         )
       }
+      changedPaths = await walkWorkspaceFiles(workspace)
     } else {
       throw new RequestValidationError('Request must contain "files" or "diff"')
     }
 
-    await ensureDefaultTsconfig(workspace, request)
-
-    await git(workspace, ['add', '-A'])
+    await ensureDefaultTsconfig(workspace, request, changedPaths)
+    await git(workspace, ['add', '--all', '--force'])
 
     return {
       workspace,
