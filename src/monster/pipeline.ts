@@ -19,11 +19,15 @@ import { runRuntimeUIAudit } from './runtime-ui.js'
 import { createVerificationCommandRunner, sandboxSupported } from './sandbox.js'
 
 export interface PipelineRuntimeResult {
-  ui?: UIAuditBundle
+  ui?: PipelineUIAuditBundle
   rust?: RustRuntimeResult
   uiSkippedReason?: string
   rustSkippedReason?: string
   errors: Array<{ stage: 'runtime-ui' | 'runtime-rust'; error: string }>
+}
+
+type PipelineUIAuditBundle = UIAuditBundle & {
+  cleanup?: () => Promise<void>
 }
 
 export interface PipelineResult {
@@ -61,6 +65,7 @@ export interface PipelineOptions {
   runtimeUI?: boolean
   runtimeRust?: boolean
   uiRoutes?: string[]
+  outputDir?: string
   forceTwoDotDiff?: boolean
   deps?: Partial<PipelineDependencies>
 }
@@ -232,6 +237,7 @@ export const runPipeline = async (
               cwd: reviewWorkspace,
               routes: options.uiRoutes ?? MONSTER_CONFIG.uiCheckRoutes,
               port: MONSTER_CONFIG.devServerPort,
+              ...(options.outputDir ? { outputDir: options.outputDir } : {}),
             })
             .then(
               (bundle) => ({ bundle }),
@@ -298,23 +304,34 @@ ${JSON.stringify(runtimeEvidence, null, 2)}
 \`\`\``,
       runtime,
     }
-    const specialists = await deps.runSpecialists(specialistContext, {
-      uiAudit: runtime.ui,
-    })
-    const trustedLessons = options.baseSha ? await trustedLessonMemory(workspace) : []
-    const judge = deps.judgeFindings(specialists.findings, {
-      workspace,
-      packedContext: specialistContext,
-      gatekeeper,
-      lessons: trustedLessons,
-      useLessons: !options.baseSha,
-    })
+    let specialists: SpecialistRunResult
+    let judge: JudgeResult
+    try {
+      specialists = await deps.runSpecialists(specialistContext, {
+        uiAudit: runtime.ui,
+      })
+      const trustedLessons = options.baseSha ? await trustedLessonMemory(workspace) : []
+      judge = deps.judgeFindings(specialists.findings, {
+        workspace,
+        packedContext: specialistContext,
+        gatekeeper,
+        lessons: trustedLessons,
+        useLessons: !options.baseSha,
+      })
+    } finally {
+      await runtime.ui?.cleanup?.()
+    }
     const specialistErrors = [
       specialists.rust.error,
       specialists.typescript.error,
       specialists.uiVision.error,
     ].filter((error): error is string => Boolean(error))
-    const incomplete = specialistErrors.length > 0
+    const uiAuditIncomplete =
+      uiDecision.run &&
+      (!runtime.ui ||
+        !runtime.ui.passed ||
+        runtime.errors.some((error) => error.stage === 'runtime-ui'))
+    const incomplete = specialistErrors.length > 0 || uiAuditIncomplete
 
     let fixerError: string | undefined
     const fixer =

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import net from 'node:net'
 import { accessSync, constants, existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { performance } from 'node:perf_hooks'
@@ -82,6 +82,8 @@ export interface UIAuditBundle {
   networkErrors: UINetworkError[]
   devServer?: UIAuditDevServer
   durationMs: number
+  /** Remove the runtime-created output directory; a caller-supplied directory is left untouched. */
+  cleanup: () => Promise<void>
 }
 
 export interface InspectUIOptions {
@@ -112,6 +114,8 @@ export interface StartDevServerOptions {
 
 export interface DevServerHandle {
   plan: DevServerPlan
+  /** Loopback URL exposed by the host proxy for browser navigation. */
+  browserUrl: string
   pid?: number
   logs: { stdout: string; stderr: string }
   stop: () => Promise<void>
@@ -348,10 +352,9 @@ const terminateProcessTree = async (child: ResultPromise): Promise<void> => {
   await waitForSettlement(child, 500)
 }
 
-const createLoopbackTcpProxy = async (
-  port: number,
+export const createLoopbackTcpProxy = async (
   socketPath: string
-): Promise<() => Promise<void>> => {
+): Promise<{ port: number; close: () => Promise<void> }> => {
   const proxy = net.createServer((client) => {
     const upstream = net.createConnection(socketPath)
     client.on('error', () => upstream.destroy())
@@ -359,12 +362,28 @@ const createLoopbackTcpProxy = async (
     client.pipe(upstream)
     upstream.pipe(client)
   })
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    proxy.once('error', rejectPromise)
-    proxy.listen(port, '127.0.0.1', () => resolvePromise())
-  })
-  return async () => {
+  try {
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      proxy.once('error', rejectPromise)
+      proxy.listen(0, '127.0.0.1', () => resolvePromise())
+    })
+  } catch (error) {
+    proxy.close()
+    throw error
+  }
+  const address = proxy.address()
+  if (!address || typeof address === 'string') {
     await new Promise<void>((resolvePromise) => proxy.close(() => resolvePromise()))
+    throw new Error('Loopback TCP proxy did not expose a bound port')
+  }
+  let closed = false
+  return {
+    port: address.port,
+    close: async () => {
+      if (closed) return
+      closed = true
+      await new Promise<void>((resolvePromise) => proxy.close(() => resolvePromise()))
+    },
   }
 }
 
@@ -431,9 +450,12 @@ export const startDevServer = async (
   const proxySocket = (child as unknown as { sandboxNetworkProxySocket?: string })
     .sandboxNetworkProxySocket
   let closeLoopbackProxy: (() => Promise<void>) | undefined
+  let browserUrl = plan.url
   if (proxySocket) {
     try {
-      closeLoopbackProxy = await createLoopbackTcpProxy(port, proxySocket)
+      const proxy = await createLoopbackTcpProxy(proxySocket)
+      closeLoopbackProxy = proxy.close
+      browserUrl = `http://127.0.0.1:${proxy.port}`
     } catch (error) {
       await terminateProcessTree(child)
       throw error
@@ -465,11 +487,14 @@ export const startDevServer = async (
   )
 
   const stop = async () => {
-    await terminateProcessTree(child)
-    if (closeLoopbackProxy) await closeLoopbackProxy()
+    try {
+      await terminateProcessTree(child)
+    } finally {
+      if (closeLoopbackProxy) await closeLoopbackProxy()
+    }
   }
   const ready = await waitForServer(
-    plan.url,
+    browserUrl,
     options.startupTimeoutMs ?? 30_000,
     () => exited
   )
@@ -486,7 +511,7 @@ export const startDevServer = async (
     throw new Error(`Dev server ${state} at ${plan.url}: ${detail}`)
   }
 
-  return { plan, pid: child.pid, logs, stop }
+  return { plan, browserUrl, pid: child.pid, logs, stop }
 }
 
 const formatConsoleLocation = (location: {
@@ -503,6 +528,30 @@ const formatConsoleLocation = (location: {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
+/**
+ * Allow only HTTP(S) requests to the exact origin selected for this audit.
+ *
+ * This intentionally fails closed instead of resolving hostnames or trying to
+ * maintain an exhaustive IP-range list: every foreign origin, including
+ * loopback, private, link-local, metadata, and reserved destinations, is
+ * blocked before Chromium can connect to it. The selected audit origin is
+ * explicitly allowed because it is the host-proxy entry point for the app.
+ */
+export const isAllowedAuditRequest = (
+  requestUrl: string,
+  selectedOrigin: string
+): boolean => {
+  try {
+    const request = new URL(requestUrl)
+    const origin = new URL(selectedOrigin)
+    if (!['http:', 'https:'].includes(request.protocol)) return false
+    if (!['http:', 'https:'].includes(origin.protocol)) return false
+    return request.origin === origin.origin
+  } catch {
+    return false
+  }
+}
+
 const createDefaultOutputDir = (): Promise<string> =>
   mkdtemp(join(tmpdir(), 'monster-ui-audit-'))
 
@@ -512,9 +561,16 @@ export const inspectUI = async (
   options: InspectUIOptions = {}
 ): Promise<UIAuditBundle> => {
   const started = performance.now()
+  const ownsOutputDir = !options.outputDir
   const outputDir = options.outputDir
     ? resolve(options.outputDir)
     : await createDefaultOutputDir()
+  let cleanedUp = false
+  const cleanup = async () => {
+    if (!ownsOutputDir || cleanedUp) return
+    cleanedUp = true
+    await rm(outputDir, { recursive: true, force: true })
+  }
   const routes = [
     ...new Set((options.routes ?? MONSTER_CONFIG.uiCheckRoutes).map(normalizeRoute)),
   ]
@@ -527,14 +583,15 @@ export const inspectUI = async (
   const pageErrors: UIPageError[] = []
   const networkErrors: UINetworkError[] = []
 
-  await mkdir(outputDir, { recursive: true })
-  const executablePath = options.chromiumExecutablePath ?? systemChromiumExecutable()
-  const browser = await chromium.launch({
-    headless: options.headless ?? true,
-    ...(executablePath ? { executablePath } : {}),
-  })
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
 
   try {
+    await mkdir(outputDir, { recursive: true })
+    const executablePath = options.chromiumExecutablePath ?? systemChromiumExecutable()
+    browser = await chromium.launch({
+      headless: options.headless ?? true,
+      ...(executablePath ? { executablePath } : {}),
+    })
     for (const viewport of UI_AUDIT_VIEWPORTS) {
       const context = await browser.newContext({
         viewport: { width: viewport.width, height: viewport.height },
@@ -545,6 +602,32 @@ export const inspectUI = async (
       try {
         for (const route of routes) {
           const page = await context.newPage()
+          const blockedRequests = new Set<unknown>()
+          await page.route('**/*', async (interceptedRoute) => {
+            const request = interceptedRoute.request()
+            if (isAllowedAuditRequest(request.url(), selectedOrigin)) {
+              await interceptedRoute.continue()
+              return
+            }
+            blockedRequests.add(request)
+            const url = request.url()
+            const message = `Blocked network request to non-audit origin: ${url}`
+            networkErrors.push({
+              route,
+              viewport: viewport.name,
+              type: 'request-failed',
+              url,
+              method: request.method(),
+              resourceType: request.resourceType(),
+              failure: 'blocked by audit network policy',
+            })
+            pageErrors.push({
+              route,
+              viewport: viewport.name,
+              message,
+            })
+            await interceptedRoute.abort('blockedbyclient')
+          })
           page.on('console', (message) => {
             if (message.type() !== 'error') return
             consoleErrors.push({
@@ -563,6 +646,7 @@ export const inspectUI = async (
             })
           })
           page.on('requestfailed', (request) => {
+            if (blockedRequests.has(request)) return
             networkErrors.push({
               route,
               viewport: viewport.name,
@@ -643,8 +727,11 @@ export const inspectUI = async (
         await context.close()
       }
     }
+  } catch (error) {
+    await cleanup()
+    throw error
   } finally {
-    await browser.close()
+    if (browser) await browser.close()
   }
 
   return {
@@ -658,6 +745,7 @@ export const inspectUI = async (
     pageErrors,
     networkErrors,
     durationMs: Math.round(performance.now() - started),
+    cleanup,
   }
 }
 
@@ -686,7 +774,7 @@ export const runRuntimeUIAudit = async (
   })
 
   try {
-    const bundle = await inspectUI(server.plan.url, options)
+    const bundle = await inspectUI(server.browserUrl, options)
     bundle.devServer = {
       command: server.plan.command,
       args: server.plan.args,

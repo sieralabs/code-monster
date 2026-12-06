@@ -1,11 +1,13 @@
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import {
+  createLoopbackTcpProxy,
   inspectUI,
+  isAllowedAuditRequest,
   normalizeRoute,
   resolveDevServerPlan,
   screenshotFileName,
@@ -22,6 +24,7 @@ type Handler = (value: unknown) => void
 const makePage = (finalUrl = 'http://127.0.0.1:3099/', gotoFails = false) => {
   const handlers = new Map<string, Handler[]>()
   const page: any = {
+    route: vi.fn(async () => {}),
     on: vi.fn((event: string, handler: Handler) => {
       handlers.set(event, [...(handlers.get(event) ?? []), handler])
       return page
@@ -80,6 +83,27 @@ const installBrowserMock = (finalUrl?: string, gotoFails = false) => {
 }
 
 describe('runtime-ui helpers', () => {
+  test('allows same-origin requests, including the loopback audit proxy', () => {
+    expect(
+      isAllowedAuditRequest(
+        'http://127.0.0.1:3099/assets/app.js',
+        'http://127.0.0.1:3099'
+      )
+    ).toBe(true)
+  })
+
+  test('blocks foreign, private, and local destinations without DNS resolution', () => {
+    const selectedOrigin = 'http://127.0.0.1:3099'
+    expect(isAllowedAuditRequest('https://example.test/api', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('http://10.0.0.7/metadata', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('http://localhost:8080/', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('http://127.0.0.1:8080/', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('http://[::1]:8080/', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('file:///etc/passwd', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('data:text/plain,secret', selectedOrigin)).toBe(false)
+    expect(isAllowedAuditRequest('javascript:alert(1)', selectedOrigin)).toBe(false)
+  })
+
   test('normalizes routes and creates collision-resistant screenshot names', () => {
     expect(normalizeRoute('dashboard')).toBe('/dashboard')
     expect(normalizeRoute('/')).toBe('/')
@@ -108,6 +132,21 @@ describe('runtime-ui helpers', () => {
       port: 4321,
       url: 'http://127.0.0.1:4321',
     })
+  })
+
+  test('assigns distinct host ports to concurrent loopback proxies', async () => {
+    const first = await createLoopbackTcpProxy(
+      join(tmpdir(), `monster-ui-proxy-${Date.now()}-1.sock`)
+    )
+    const second = await createLoopbackTcpProxy(
+      join(tmpdir(), `monster-ui-proxy-${Date.now()}-2.sock`)
+    )
+
+    expect(first.port).toBeGreaterThan(0)
+    expect(second.port).toBeGreaterThan(0)
+    expect(first.port).not.toBe(second.port)
+
+    await Promise.all([first.close(), second.close()])
   })
 })
 
@@ -207,5 +246,28 @@ describe('inspectUI', () => {
     expect(first.outputDir).not.toBe(second.outputDir)
     expect(first.outputDir).not.toContain(cwd)
     expect(second.outputDir).not.toContain(cwd)
+  })
+
+  test('cleans a runtime-created output directory without deleting caller-owned output', async () => {
+    installBrowserMock()
+    const callerOutputDir = mkdtempSync(join(tmpdir(), 'monster-ui-owned-output-'))
+
+    const owned = await inspectUI('http://127.0.0.1:3099', {
+      routes: ['/'],
+      settleMs: 0,
+    })
+    const supplied = await inspectUI('http://127.0.0.1:3099', {
+      routes: ['/'],
+      outputDir: callerOutputDir,
+      settleMs: 0,
+    })
+
+    expect(existsSync(owned.outputDir)).toBe(true)
+    await owned.cleanup()
+    await owned.cleanup()
+    expect(existsSync(owned.outputDir)).toBe(false)
+
+    await supplied.cleanup()
+    expect(existsSync(callerOutputDir)).toBe(true)
   })
 })

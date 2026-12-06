@@ -39,6 +39,12 @@ model roles, all configurable through environment variables (`src/monster/config
 Any endpoint that speaks the OpenAI chat-completions API (DeepSeek, OpenRouter, OpenAI, vLLM,
 Ollama, LM Studio, …) works by setting `MONSTER_BASE_URL` and `MONSTER_API_KEY`.
 
+## REST API
+
+Run Code Monster as a service and any agent can request reviews over HTTP with an API key —
+no install, no own model key. See [docs/API.md](docs/API.md) for endpoints, auth, examples,
+and deployment.
+
 ## Review thresholds
 
 Behavior is driven by a small, explicit config:
